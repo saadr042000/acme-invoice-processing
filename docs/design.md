@@ -16,8 +16,8 @@ invoice file and carries it to one of three business outcomes, with a recorded r
 
 A technical failure, such as an unreadable file, is `FAILED`. It is never reported as a business decision.
 
-**The governing rule: agents advise, code decides what is allowed.** Fixed rules set the best outcome an invoice can
-reach. Agents extract, investigate, argue and explain, and they can make an outcome stricter but never more
+**The governing rule: agents advise, code decides what is allowed.** Validation only flags problems. The VP agent then
+reviews every invoice, flagged or not, and fixed approval rules set the best outcome it can choose. Agents extract, investigate, argue and explain, and they can make an outcome stricter but never more
 lenient. A persuasive invoice or a bad model answer therefore cannot cause a payment that the rules forbid.
 
 ## 2. What the sample data shows
@@ -93,14 +93,15 @@ class ExtractedInvoice:
 
 **Input:** `ExtractedInvoice`. **Output:** `ValidationReport`. **Agent:** Investigator.
 
-All rules run every time, so the report lists every problem and not only the first. Each finding has a code, a
-severity, a message and its evidence. Severity sets the best decision still possible:
+Validation flags problems and decides nothing. Every invoice goes on to Approval, whatever is found. All rules run
+every time, so the report lists every problem and not only the first. Each finding has a code, a severity, a message
+and its evidence:
 
-| Severity | Best decision possible | Rules |
+| Severity | Meaning | Rules |
 |---|---|---|
-| `BLOCK` | Reject | Missing vendor, invoice number, total or lines; quantity or price not above zero; unknown item; zero-stock item; summed quantity over stock; wrong arithmetic (over $0.01); duplicate |
-| `HOLD` | Escalate | Currency other than USD; revision of an invoice already on record; missing or unreadable due date; prior payment status unknown |
-| `NOTE` | Approve, with a written reason | Price over 10% from catalogue; total from $9,000 to $10,000; due date over 3 days off the stated terms; scanning corrections; revision with no original on record |
+| `BLOCK` | Cannot be paid as submitted | Missing vendor, invoice number, total or lines; quantity or price not above zero; unknown item; zero-stock item; summed quantity over stock; wrong arithmetic (over $0.01); duplicate |
+| `HOLD` | Needs a person's judgement | Currency other than USD; revision of an invoice already on record; missing or unreadable due date; prior payment status unknown |
+| `NOTE` | Unusual, may be acceptable | Price over 10% from catalogue; total from $9,000 to $10,000; due date over 3 days off the stated terms; scanning corrections; revision with no original on record |
 
 A duplicate has the same vendor and invoice number as an earlier invoice that was not rejected, with the same
 content. Different content makes it a revision. Rejected invoices may be resubmitted.
@@ -113,23 +114,40 @@ Due dates are compared with the invoice's own date and not with today's, because
 
 ```python
 class ValidationReport:
-    findings: tuple[Finding, ...]
+    findings: tuple[Finding, ...]  # empty when nothing is wrong
     computed_total: Decimal | None
-    best_decision: Decision  # derived in code from the worst severity
 ```
 
 ### Stage 3: Approval
 
 **Input:** invoice and report. **Output:** `ApprovalDecision`. **Agents:** Approver (acting VP) and Critic.
 
+The VP agent reviews **every** invoice, including clean ones and ones certain to be rejected, so every outcome has a
+written reason. Approval rules limit its choice according to the most serious finding:
+
+| Most serious finding | $10,000 or less | Over $10,000 |
+|---|---|---|
+| None | Approve | Approve, if the scrutiny checklist passes |
+| `NOTE` | Approve, with a written reason | Escalate |
+| `HOLD` | Escalate | Escalate |
+| `BLOCK` | Reject | Reject |
+
+These are the most lenient decisions allowed. The agent may always be stricter.
+
 1. The Approver drafts `APPROVE`, `REJECT` or `ESCALATE`, with reasons that cite finding codes.
 2. The Critic checks the draft: is every finding addressed, is each claim supported by evidence, is the decision
    allowed?
 3. Objections go back to the Approver, for at most two revisions. If they still disagree, the result is `ESCALATE`.
-4. Code applies the limit: `final = stricter_of(agent_decision, report.best_decision)`.
+4. Code applies the limit from the table: `final = stricter_of(agent_decision, allowed_decision)`.
 
-**Over $10,000**, any `NOTE` also means `ESCALATE`. Approval requires no findings at all and a completed scrutiny
-checklist covering vendor, amount, items and terms.
+**Scrutiny checklist, over $10,000.** The Approver marks each item pass or fail and cites evidence. The Critic checks
+every answer, and any fail or missing answer means `ESCALATE`.
+
+- **Vendor:** named, with no sign of a changed identity
+- **Amount:** the recomputed total matches, and prices match the catalogue
+- **Items:** every item is known and within stock
+- **Terms:** the due date is present and fits the payment terms
+- **Pressure:** no urgency, threats or unusual payment requests
 
 ```python
 class ApprovalDecision:
@@ -215,6 +233,9 @@ invoice goes to `PENDING_REVIEW`; the system never switches to offline mode sile
 
 ### Data
 
+- Setup follows the brief: `inventory.db` is created once, before the first run, with the brief's table and four seed
+  rows. We keep that script in the repository as `scripts/init_db.py` and make it safe to run twice. If the database
+  is missing, `main.py` stops and says which command to run.
 - `inventory(item, stock)` as in the brief, plus `unit_price`: WidgetA $250, WidgetB $500, GadgetX $750. These prices
   are inferred from the samples. FakeItem has none.
 - `runs`, `decisions`, `payments` and an append-only `events` table for the audit trail.
@@ -242,6 +263,7 @@ sent to xAI. Both need resolving before real use.
 ## 7. Using it
 
 ```bash
+python scripts/init_db.py                                      # once, before the first run
 python main.py --invoice_path=data/invoices/invoice_1001.txt   # one file, as in the brief
 python main.py --invoice_path=data/invoices                    # a folder
 ```
@@ -278,7 +300,9 @@ deployment.
 
 ## 10. Assumptions to confirm
 
-1. **Over stock means reject.** The brief says only "flag". The alternative is to hold for a person; it is one
-   severity setting.
-2. **Wrong totals mean reject**, even in Acme's favour, because the amount owed is unclear.
+1. **Over stock ends in rejection.** Validation flags it, as the brief asks, and the approval rules then allow only
+   `REJECT`. The alternative is to escalate to a person; it is one severity setting.
+2. **Wrong totals end in rejection**, even in Acme's favour, because the amount owed is unclear.
 3. **The agent may approve clean invoices over $10K** without a person, since the brief asks for a simulated VP.
+4. **"No internet" does not rule out the Grok API.** The brief asks for both. This question is open with the project
+   manager. If no outside calls are allowed, we add an adapter for a model running locally.
