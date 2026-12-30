@@ -1,0 +1,107 @@
+from decimal import Decimal
+
+import pytest
+from conftest import MakeInvoice
+
+from acme_invoices.agents.offline import OfflineApprover, OfflineCritic
+from acme_invoices.domain.models import (
+    ApprovalCase,
+    ApprovalDecision,
+    ApprovalDraft,
+    Decision,
+    ExtractedInvoice,
+    Finding,
+    Severity,
+    ValidationReport,
+)
+from acme_invoices.domain.policy import Policy, allowed_decision
+from acme_invoices.stages.approval import approve
+
+
+def _report(*severities: Severity, total: str = "500") -> ValidationReport:
+    findings = tuple(
+        Finding(code=f"F{i}", severity=s, message="m") for i, s in enumerate(severities)
+    )
+    return ValidationReport(findings=findings, computed_total=Decimal(total))
+
+
+@pytest.mark.parametrize(
+    ("severities", "total", "checklist", "expected"),
+    [
+        ((), "10000", False, Decision.APPROVE),
+        ((), "10000.01", False, Decision.ESCALATE),
+        ((), "10000.01", True, Decision.APPROVE),
+        ((Severity.NOTE,), "10000", False, Decision.APPROVE),
+        ((Severity.NOTE,), "10000.01", True, Decision.ESCALATE),
+        ((Severity.HOLD, Severity.NOTE), "500", False, Decision.ESCALATE),
+        ((Severity.NOTE, Severity.BLOCK, Severity.HOLD), "20000", True, Decision.REJECT),
+    ],
+)
+def test_approval_limits(
+    severities: tuple[Severity, ...], total: str, checklist: bool, expected: Decision
+) -> None:
+    result = allowed_decision(
+        _report(*severities, total=total), Decimal(total), Policy(), checklist_passed=checklist
+    )
+    assert result is expected
+
+
+class FixedApprover:
+    """Always gives the same answer, like a model that has been misled."""
+
+    def __init__(self, decision: Decision) -> None:
+        self.decision = decision
+        self.objections: list[tuple[str, ...]] = []
+
+    def draft(self, case: ApprovalCase, objections: tuple[str, ...]) -> ApprovalDraft:
+        self.objections.append(objections)
+        return ApprovalDraft(decision=self.decision, reasoning="Trust me.")
+
+
+class SilentCritic:
+    def review(self, case: ApprovalCase, draft: ApprovalDraft) -> tuple[str, ...]:
+        return ()
+
+
+class StubbornCritic:
+    def review(self, case: ApprovalCase, draft: ApprovalDraft) -> tuple[str, ...]:
+        return ("Not convinced.",)
+
+
+def test_misled_agents_cannot_approve_a_blocked_invoice(make_invoice: MakeInvoice) -> None:
+    for critic in (SilentCritic(), StubbornCritic(), OfflineCritic()):
+        decision = approve(
+            make_invoice(),
+            _report(Severity.BLOCK),
+            FixedApprover(Decision.APPROVE),
+            critic,
+            Policy(),
+        )
+        assert decision.decision is Decision.REJECT
+        assert "Approval rules changed" in decision.reasoning
+
+
+def test_an_agent_may_be_stricter_than_the_rules(make_invoice: MakeInvoice) -> None:
+    decision = approve(
+        make_invoice(), _report(), FixedApprover(Decision.REJECT), SilentCritic(), Policy()
+    )
+    assert decision.decision is Decision.REJECT
+
+
+def test_lasting_disagreement_goes_to_a_person(make_invoice: MakeInvoice) -> None:
+    approver = FixedApprover(Decision.APPROVE)
+    decision = approve(make_invoice(), _report(), approver, StubbornCritic(), Policy())
+    assert decision.decision is Decision.ESCALATE
+    assert approver.objections == [(), ("Not convinced.",), ("Not convinced.",)]
+
+
+@pytest.mark.parametrize("severity", list(Severity))
+def test_offline_agents_explain_every_finding(
+    severity: Severity, make_invoice: MakeInvoice
+) -> None:
+    invoice: ExtractedInvoice = make_invoice()
+    decision: ApprovalDecision = approve(
+        invoice, _report(severity), OfflineApprover(), OfflineCritic(), Policy()
+    )
+    assert decision.cited_findings == ("F0",)
+    assert len(decision.critique_rounds) == 1
