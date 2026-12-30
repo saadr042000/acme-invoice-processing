@@ -1,6 +1,6 @@
 # Design: Acme invoice processing
 
-Status: proposed. Nothing described here is implemented yet.
+Status: step 1 of the build order (section 9) is implemented. The rest is planned.
 Brief: [galatiq-case-invoices](https://github.com/galatiq-ai/galatiq-case-invoices)
 
 ## 1. Goal
@@ -198,9 +198,9 @@ main.py                 command line entry point
 src/acme_invoices/
   domain/               records, severities, decision limits; no I/O or frameworks
   stages/               ingestion, validation (one function per rule), approval, payment
-  agents/               extractor, investigator, approver, critic; prompts and tools
-  ports.py              interfaces: LanguageModel, Inventory, Ledger, PaymentGateway, Clock
-  adapters/             Grok, offline model, SQLite, mock payment, file readers
+  agents/               each role, in a fixed-rule (offline) and a language model version
+  ports.py              interfaces: the agent roles, Inventory, Ledger, PaymentGateway, readers
+  adapters/             Grok, SQLite, mock payment, file readers
   orchestrator.py       LangGraph wiring only
   config.py             typed settings and policy limits
 ```
