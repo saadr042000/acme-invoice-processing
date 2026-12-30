@@ -1,6 +1,6 @@
 # Design: Acme invoice processing
 
-Status: step 1 of the build order (section 9) is implemented. The rest is planned.
+Status: steps 1 and 2 of the build order (section 9) are implemented. The rest is planned.
 Brief: [galatiq-case-invoices](https://github.com/galatiq-ai/galatiq-case-invoices)
 
 ## 1. Goal
@@ -61,6 +61,7 @@ flowchart LR
 
 1. Check the file: allowed type, at most 10 MB, at most 50 PDF pages. Hash its contents.
 2. JSON, CSV and XML are parsed by code, with no model call. The CSV reader handles both layouts in the samples.
+   Repeated or contradictory fields are refused, since choosing one of two totals would be a guess.
 3. TXT and PDF become text, and the Extractor returns structured fields. For each key field it also returns the
    source text it used.
 4. Check the result: it fits the schema, the quoted source text exists in the document, and the arithmetic adds up.
@@ -304,5 +305,6 @@ deployment.
    `REJECT`. The alternative is to escalate to a person; it is one severity setting.
 2. **Wrong totals end in rejection**, even in Acme's favour, because the amount owed is unclear.
 3. **The agent may approve clean invoices over $10K** without a person, since the brief asks for a simulated VP.
-4. **"No internet" does not rule out the Grok API.** The brief asks for both. This question is open with the project
+4. **Dates such as 02/03/2026 are read month first**, because Acme is a US company.
+5. **"No internet" does not rule out the Grok API.** The brief asks for both. This question is open with the project
    manager. If no outside calls are allowed, we add an adapter for a model running locally.

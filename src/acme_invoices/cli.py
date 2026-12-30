@@ -10,7 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from acme_invoices.adapters.mock_bank import MockBank
-from acme_invoices.adapters.readers import TextReader
+from acme_invoices.adapters.parsers import RoutedExtractor
+from acme_invoices.adapters.readers import FileReader
 from acme_invoices.adapters.sqlite import SqliteInventory, SqliteLedger
 from acme_invoices.agents.offline import OfflineApprover, OfflineCritic, OfflineExtractor
 from acme_invoices.domain.errors import SetupError
@@ -20,8 +21,10 @@ from acme_invoices.orchestrator import Pipeline, Services
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Return 0 for any business outcome, 1 for a failure and 2 for a setup problem."""
-    parser = argparse.ArgumentParser(description="Process an invoice.")
-    parser.add_argument("--invoice_path", type=Path, required=True)
+    parser = argparse.ArgumentParser(
+        description="Process an invoice, or every invoice in a folder."
+    )
+    parser.add_argument("--invoice_path", type=Path, required=True, help="a file or a folder")
     parser.add_argument("--inventory_db", type=Path, default=Path("inventory.db"))
     parser.add_argument("--ledger_db", type=Path, default=Path("ledger.db"))
     parser.add_argument("--log_file", type=Path, default=Path("logs/pipeline.jsonl"))
@@ -30,6 +33,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if os.environ.get("LLM_PROVIDER", "offline").lower() != "offline":
             raise SetupError("Only offline mode is built so far. Set LLM_PROVIDER=offline.")
+        paths = _invoice_files(args.invoice_path)
         inventory = SqliteInventory(args.inventory_db)
     except SetupError as error:
         print(f"Setup problem: {error}", file=sys.stderr)
@@ -40,8 +44,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Mode: offline (fixed rules, no language model)")
         pipeline = Pipeline(
             Services(
-                reader=TextReader(),
-                extractor=OfflineExtractor(),
+                reader=FileReader(),
+                extractor=RoutedExtractor(OfflineExtractor()),
                 approver=OfflineApprover(),
                 critic=OfflineCritic(),
                 inventory=inventory,
@@ -49,12 +53,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gateway=MockBank(),
             )
         )
-        result = pipeline.process(args.invoice_path)
+        results = []
+        for path in paths:
+            results.append(pipeline.process(path))
+            _show(results[-1])
     finally:
         logging.getLogger("acme_invoices").removeHandler(handler)
         handler.close()
-    _show(result)
-    return 1 if result.outcome is Outcome.FAILED else 0
+    if len(results) > 1:
+        _show_summary(results)
+    return 1 if any(result.outcome is Outcome.FAILED for result in results) else 0
+
+
+def _invoice_files(path: Path) -> list[Path]:
+    """List a folder's files in name order, so that results are repeatable."""
+    if not path.is_dir():
+        return [path]
+    files = sorted(p for p in path.iterdir() if p.is_file() and not p.name.startswith("."))
+    if not files:
+        raise SetupError("The folder contains no files.")
+    return files
 
 
 def _show(result: RunResult) -> None:
@@ -73,6 +91,16 @@ def _show(result: RunResult) -> None:
         rounds = len(result.decision.critique_rounds)
         print(f"3 Approval    {result.decision.decision} after {rounds} review round(s)")
     print(f"\nResult: {result.outcome}\nReason: {result.reason}\nRun ID: {result.run_id}")
+
+
+def _show_summary(results: list[RunResult]) -> None:
+    width = max(len(result.source_name) for result in results)
+    print(f"\n{'=' * 72}\nSummary of {len(results)} files\n")
+    for result in results:
+        print(f"{result.source_name:<{width}}  {result.outcome:<14}  {result.reason}")
+    print()
+    for outcome in Outcome:
+        print(f"{outcome:<14}  {sum(result.outcome is outcome for result in results)}")
 
 
 class _JsonFormatter(logging.Formatter):

@@ -48,12 +48,31 @@ def test_rejects_a_suspicious_invoice(capsys: pytest.CaptureFixture[str]) -> Non
     assert _runs() == [("REJECTED", "OUT_OF_STOCK,UNCLEAR_DUE_DATE")]
 
 
-def test_never_pays_an_invoice_it_cannot_read_yet(capsys: pytest.CaptureFixture[str]) -> None:
-    readable = {"invoice_1001.txt", "invoice_1003.txt"}
-    for path in INVOICES.iterdir():
-        if path.name not in readable:
-            assert _run(path) == 1, path.name
-    assert "Paid" not in capsys.readouterr().out
+def test_processes_a_folder_and_pays_each_invoice_once(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _run(INVOICES) == 0
+    output = capsys.readouterr().out
+    paid = [row for row in output.splitlines() if row.startswith("Paid ")]
+    assert len(paid) == len(set(paid)) == 7
+    assert "Summary of 20 files" in output
+
+    results = dict(zip(sorted(p.name for p in INVOICES.iterdir()), _runs(), strict=True))
+    assert results["invoice_1004_revised.json"] == ("PENDING_REVIEW", "REVISION")
+    assert results["invoice_1011.txt"] == ("REJECTED", "DUPLICATE")
+    assert results["invoice_1013.pdf"][0] == "REJECTED"
+
+
+def test_one_bad_file_does_not_stop_a_folder(
+    workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = workspace / "inbox"
+    folder.mkdir()
+    (folder / ".hidden").write_text("ignored")
+    (folder / "a.docx").write_text("unsupported")
+    (folder / "b.txt").write_bytes((INVOICES / "invoice_1001.txt").read_bytes())
+    assert _run(folder) == 1
+    assert [outcome for outcome, _ in _runs()] == ["FAILED", "PAID"]
 
 
 def test_logs_are_json_without_invoice_text(workspace: Path) -> None:
@@ -92,6 +111,8 @@ def test_setup_problems(
     monkeypatch.setenv("LLM_PROVIDER", "grok")
     assert _run(INVOICES / "invoice_1001.txt") == 2
     monkeypatch.delenv("LLM_PROVIDER")
+    (workspace / "empty").mkdir()
+    assert _run(workspace / "empty") == 2
     (workspace / "inventory.db").unlink()
     assert _run(INVOICES / "invoice_1001.txt") == 2
     assert "scripts/init_db.py" in capsys.readouterr().err
