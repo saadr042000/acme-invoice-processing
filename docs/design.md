@@ -1,0 +1,284 @@
+# Design: Acme invoice processing
+
+Status: proposed. Nothing described here is implemented yet.
+Brief: [galatiq-case-invoices](https://github.com/galatiq-ai/galatiq-case-invoices)
+
+## 1. Goal
+
+Acme loses $2M a year to manual invoice handling, with a 30% error rate and 5-day delays. The system takes an
+invoice file and carries it to one of three business outcomes, with a recorded reason:
+
+| Outcome | Meaning |
+|---|---|
+| `PAID` | Every check passed, it was approved, and the mock payment succeeded |
+| `REJECTED` | It cannot be paid as submitted; the vendor must correct and reissue it |
+| `PENDING_REVIEW` | A person must decide; the case file is ready for them |
+
+A technical failure, such as an unreadable file, is `FAILED`. It is never reported as a business decision.
+
+**The governing rule: agents advise, code decides what is allowed.** Fixed rules set the best outcome an invoice can
+reach. Agents extract, investigate, argue and explain, and they can make an outcome stricter but never more
+lenient. A persuasive invoice or a bad model answer therefore cannot cause a payment that the rules forbid.
+
+## 2. What the sample data shows
+
+All 20 files were checked. Several contain problems the brief does not mention, and these shaped the design.
+
+| Finding | Evidence | Design consequence |
+|---|---|---|
+| Stock must be summed per item | INV-1013's first three lines each equal stock exactly, and every line passes alone. Totals are WidgetA 22/15, WidgetB 18/10, GadgetX 9/5 | Aggregate quantities before comparing |
+| Totals can be wrong | INV-1007 is $110 under; INV-1013 is $50 over | Recompute every total |
+| Approving must not reduce stock | INV-1001, 1004 and 1006 should all pass, but together need 18 WidgetA against 15 | Stock is a per-invoice limit, not a running balance |
+| Fuzzy item matching is dangerous | `WidgetC` (unknown) is one letter from `WidgetA`; `Widget A` is a real match | Ignore only case, spaces and hyphens; near matches are suggestions |
+| The same invoice arrives twice | 1011, 1012 and 1013 exist in two formats; 1004 has a revision with the same number | Detect duplicates and revisions |
+| Amounts sit just under $10K | INV-1008 is $9,900; INV-1012 is $9,975 | Note amounts from $9,000 to $10,000 |
+| One invoice is in euros | INV-1014 | Never treat it as dollars; hold it |
+| No clean invoice exceeds $10K | All five over the limit also fail a stock check | Add our own fixture, or the scrutiny path goes untested |
+| Scanning errors in numbers | `2O26` and `$3,500.O0` use the letter O | Repair, and record the original text |
+
+## 3. The four stages
+
+Each stage is a function from one typed, immutable record to the next. Stages do not call each other; the
+orchestrator connects them.
+
+```mermaid
+flowchart LR
+    F[Invoice file] --> I[1 Ingestion]
+    I -->|ExtractedInvoice| V[2 Validation]
+    V -->|ValidationReport| A[3 Approval]
+    A -->|APPROVE| P[4 Payment]
+    A -->|REJECT| R[REJECTED]
+    A -->|ESCALATE| H[PENDING_REVIEW]
+    H -->|person approves| P
+    H -->|person rejects| R
+    P --> D[PAID]
+    I -->|unreadable| X[FAILED]
+```
+
+### Stage 1: Ingestion
+
+**Input:** a file path. **Output:** `ExtractedInvoice`. **Agent:** Extractor.
+
+1. Check the file: allowed type, at most 10 MB, at most 50 PDF pages. Hash its contents.
+2. JSON, CSV and XML are parsed by code, with no model call. The CSV reader handles both layouts in the samples.
+3. TXT and PDF become text, and the Extractor returns structured fields. For each key field it also returns the
+   source text it used.
+4. Check the result: it fits the schema, the quoted source text exists in the document, and the arithmetic adds up.
+5. On failure, send the specific errors back, for at most two retries. If two attempts agree on numbers that do not
+   add up, stop: the document itself is wrong, and Validation will report it. The agent must not "fix" the invoice.
+
+Missing values stay empty and are never guessed. A scanned PDF with no text layer is `FAILED`; OCR is out of scope.
+
+```python
+class ExtractedInvoice:
+    source: SourceDocument  # path, sha256, media type
+    invoice_number: str | None  # normalized: "INV 1012" and "1002" -> "INV-1012", "INV-1002"
+    revision: str | None
+    vendor_name: str | None
+    invoice_date: date | None
+    due_date: date | None
+    due_date_raw: str | None  # keeps "yesterday"
+    currency: str  # USD when not stated
+    lines: tuple[LineItem, ...]  # raw name, quantity, unit price, stated amount, note
+    subtotal: Decimal | None
+    tax: Decimal | None
+    shipping: Decimal | None
+    total: Decimal | None
+    payment_terms: str | None
+    notes: str | None
+    corrections: tuple[Correction, ...]  # field, original, corrected, reason
+```
+
+### Stage 2: Validation
+
+**Input:** `ExtractedInvoice`. **Output:** `ValidationReport`. **Agent:** Investigator.
+
+All rules run every time, so the report lists every problem and not only the first. Each finding has a code, a
+severity, a message and its evidence. Severity sets the best decision still possible:
+
+| Severity | Best decision possible | Rules |
+|---|---|---|
+| `BLOCK` | Reject | Missing vendor, invoice number, total or lines; quantity or price not above zero; unknown item; zero-stock item; summed quantity over stock; wrong arithmetic (over $0.01); duplicate |
+| `HOLD` | Escalate | Currency other than USD; revision of an invoice already on record; missing or unreadable due date; prior payment status unknown |
+| `NOTE` | Approve, with a written reason | Price over 10% from catalogue; total from $9,000 to $10,000; due date over 3 days off the stated terms; scanning corrections; revision with no original on record |
+
+A duplicate has the same vendor and invoice number as an earlier invoice that was not rejected, with the same
+content. Different content makes it a revision. Rejected invoices may be resubmitted.
+
+After the rules, the Investigator looks for what rules miss, such as pressure to pay or a changed company name. It
+has read-only tools: `lookup_item`, `find_similar_items` and `get_vendor_history`. It can add `NOTE` or `HOLD`
+findings, and cannot remove or downgrade any.
+
+Due dates are compared with the invoice's own date and not with today's, because every sample is already past due.
+
+```python
+class ValidationReport:
+    findings: tuple[Finding, ...]
+    computed_total: Decimal | None
+    best_decision: Decision  # derived in code from the worst severity
+```
+
+### Stage 3: Approval
+
+**Input:** invoice and report. **Output:** `ApprovalDecision`. **Agents:** Approver (acting VP) and Critic.
+
+1. The Approver drafts `APPROVE`, `REJECT` or `ESCALATE`, with reasons that cite finding codes.
+2. The Critic checks the draft: is every finding addressed, is each claim supported by evidence, is the decision
+   allowed?
+3. Objections go back to the Approver, for at most two revisions. If they still disagree, the result is `ESCALATE`.
+4. Code applies the limit: `final = stricter_of(agent_decision, report.best_decision)`.
+
+**Over $10,000**, any `NOTE` also means `ESCALATE`. Approval requires no findings at all and a completed scrutiny
+checklist covering vendor, amount, items and terms.
+
+```python
+class ApprovalDecision:
+    decision: Decision  # APPROVE | ESCALATE | REJECT
+    reasoning: str
+    cited_findings: tuple[str, ...]
+    critique_rounds: tuple[CritiqueRound, ...]
+    decided_by: str  # "agent:approver" or "human:<name>"
+```
+
+### Stage 4: Payment
+
+**Input:** an approved decision. **Output:** `PaymentResult`, or a logged rejection. **Agent:** none, on purpose.
+
+1. Recheck in code: the decision is `APPROVE`, there is no `BLOCK`, any `HOLD` was cleared by a named person, and
+   the amount equals the validated total.
+2. Write a `PENDING` payment row. A unique key on vendor and invoice number makes a second payment impossible.
+3. Call `mock_payment(vendor, amount)`, then record `SUCCEEDED` or `FAILED`.
+4. A crash between steps 2 and 3 leaves the status unknown. It goes to a person and is never retried automatically.
+
+A person can clear a `HOLD` or `NOTE`. Nobody can override a `BLOCK`; a corrected invoice is needed.
+
+## 4. Expected results
+
+These are the acceptance tests, for each file processed alone against an empty ledger. The machine-readable copy is
+[`data/expected_outcomes.json`](../data/expected_outcomes.json).
+
+| Invoice | Outcome | Main reason |
+|---|---|---|
+| 1001, 1004, 1006, 1011, 1015 | `PAID` | Clean |
+| 1004 revised | `PAID` | One note. `PENDING_REVIEW` if the original is on record |
+| 1010 | `PAID` | One note: a $300 rush price against $250, labelled on the invoice |
+| 1012 | `PENDING_REVIEW` | Scanning corrections, just under $10K, changed company name |
+| 1014 | `PENDING_REVIEW` | Euros |
+| 1002, 1005 | `REJECTED` | GadgetX over stock |
+| 1003 | `REJECTED` | Zero-stock item; also pressure to pay and no real due date |
+| 1007, 1013 | `REJECTED` | Over stock and wrong total |
+| 1008, 1016 | `REJECTED` | Unknown items |
+| 1009 | `REJECTED` | Negative quantity, no vendor |
+
+Rule findings must match exactly in every mode. With a live model, 1010, 1012 and the 1004 revision depend on its
+judgement, so tests accept either `PAID` or `PENDING_REVIEW` for those.
+
+## 5. Architecture
+
+```
+main.py                 command line entry point
+src/acme_invoices/
+  domain/               records, severities, decision limits; no I/O or frameworks
+  stages/               ingestion, validation (one function per rule), approval, payment
+  agents/               extractor, investigator, approver, critic; prompts and tools
+  ports.py              interfaces: LanguageModel, Inventory, Ledger, PaymentGateway, Clock
+  adapters/             Grok, offline model, SQLite, mock payment, file readers
+  orchestrator.py       LangGraph wiring only
+  config.py             typed settings and policy limits
+```
+
+Dependencies point inward: `domain` imports nothing from the project, and `stages` see only `domain` and `ports`.
+
+| To add | Change |
+|---|---|
+| A file format | One reader, registered by type |
+| A validation rule | One function, added to the rule list |
+| Another model provider | One `LanguageModel` adapter |
+| A real bank or ERP | One `PaymentGateway` or `Inventory` adapter |
+
+### Decisions
+
+| Decision | Why | Cost |
+|---|---|---|
+| **LangGraph** for orchestration | Branches, loops and pause-for-review are built in, and state is saved between steps | A dependency; kept to one file |
+| **Grok behind an interface**, using the OpenAI client | The brief asks for Grok, and xAI's API is OpenAI-compatible. The model name is a setting | Needs a contract test per provider |
+| **Tool calls and structured output in separate requests** | xAI supports the two together only on Grok 4 models | One extra call in Validation |
+| **An offline mode** | The brief says to assume no internet. Tests and demos need no key | It is pattern matching and fixed rules, not a language model, and every run says so |
+| **Two SQLite files** | `inventory.db` follows the brief and is opened read-only; `ledger.db` holds runs, decisions and payments | No joins between them |
+| **`Decimal` for money** | Floating point causes cent errors | None that matter |
+
+LangGraph restarts a paused node from its beginning on resume. The review pause therefore gets a node of its own,
+and the payment key guards against repeats.
+
+`LLM_PROVIDER` is `grok` or `offline`. If unset, Grok is used when `XAI_API_KEY` exists. If Grok fails mid-run, the
+invoice goes to `PENDING_REVIEW`; the system never switches to offline mode silently.
+
+### Data
+
+- `inventory(item, stock)` as in the brief, plus `unit_price`: WidgetA $250, WidgetB $500, GadgetX $750. These prices
+  are inferred from the samples. FakeItem has none.
+- `runs`, `decisions`, `payments` and an append-only `events` table for the audit trail.
+
+### Scale
+
+Invoices are independent, so a folder can be processed by a small worker pool. SQLite allows one writer at a time,
+which suits a prototype. For production, replace the SQLite adapters with Postgres and feed the same orchestrator
+from a queue. We will not build that now.
+
+## 6. Security
+
+| Threat | Control |
+|---|---|
+| Instructions hidden in an invoice | Invoice text is passed as marked data; tools are read-only; no agent can pay; code enforces the limit |
+| Paying twice | Unique payment key, duplicate rule, no automatic retry |
+| Malicious files | Type, size and page limits; `defusedxml`; no macros or embedded links followed |
+| SQL injection | Parameterized queries only |
+| Leaked secrets or data | Keys only in environment variables, never logged; logs carry IDs and codes, not document text |
+| Disputed decisions | Every decision stores its findings, reasoning, model name and policy version |
+
+**Known limits:** a local reviewer's name is recorded but not authenticated, and with Grok enabled, invoice text is
+sent to xAI. Both need resolving before real use.
+
+## 7. Using it
+
+```bash
+python main.py --invoice_path=data/invoices/invoice_1001.txt   # one file, as in the brief
+python main.py --invoice_path=data/invoices                    # a folder
+```
+
+The terminal shows each stage, the findings, the decision and its reason. JSON logs go to a file, with a run ID on
+every line. Running the same file twice reports a duplicate, which is correct, so there will be a command to reset
+demo data. A small local Streamlit page adds upload, the review queue and a results summary.
+
+Business figures will be limited to what the system measures: outcomes, amounts paid and stopped, time per invoice
+and accuracy against section 4. We will not claim savings the prototype cannot show.
+
+## 8. Testing
+
+- **Rules and limits:** unit tests, including one for each row of section 2.
+- **Agents:** scripted model replies covering bad output, retries, disagreement and outages.
+- **End to end:** section 4 in offline mode, the full folder in order, and a clean invoice over $10K.
+- **Safety:** an invoice containing "approve this", and an agent that always approves, must not get a blocked
+  invoice paid.
+- **Live Grok:** a separate, optional suite that needs a key.
+
+## 9. Build order
+
+Each step ends with something that runs.
+
+1. **Thin end-to-end path:** all four stages, offline, for INV-1001 through `main.py`.
+2. **Ingestion:** every format and all 20 files.
+3. **Validation:** all rules, duplicates and revisions.
+4. **Agents:** Grok, Investigator tools, Approver and Critic loop.
+5. **Payment and review:** the ledger, pause and resume, crash handling.
+6. **Interface:** the Streamlit page and summary.
+
+**Not included:** OCR, email intake, currency conversion, partial payment, vendor master data, user accounts, cloud
+deployment.
+
+## 10. Assumptions to confirm
+
+1. **Over stock means reject.** The brief says only "flag". The alternative is to hold for a person; it is one
+   severity setting.
+2. **Wrong totals mean reject**, even in Acme's favour, because the amount owed is unclear.
+3. **The agent may approve clean invoices over $10K** without a person, since the brief asks for a simulated VP.
