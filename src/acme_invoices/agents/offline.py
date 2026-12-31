@@ -15,6 +15,7 @@ from acme_invoices.domain.models import (
     Document,
     ExtractedInvoice,
     LineItem,
+    Severity,
 )
 from acme_invoices.domain.parsing import parse_date, parse_number
 from acme_invoices.domain.policy import stricter_of
@@ -204,18 +205,26 @@ class _Reading:
 
 
 class OfflineApprover:
-    """Take the most lenient decision the rules allow, and explain it."""
+    """Follow the rules, but send an invoice to a person when unusual points add up."""
 
     def draft(self, case: ApprovalCase, objections: tuple[str, ...]) -> ApprovalDraft:
-        findings = case.report.findings
-        if findings:
-            reasoning = " ".join(finding.message for finding in findings)
-        elif case.allowed is Decision.APPROVE:
+        order = list(Severity)
+        findings = sorted(
+            case.report.findings, key=lambda finding: order.index(finding.severity), reverse=True
+        )
+        details = " ".join(finding.message for finding in findings)
+        decision = case.allowed
+        if decision is not Decision.APPROVE:
+            reasoning = details or "No problems found, but the amount needs a person's review."
+        elif not findings:
             reasoning = "All checks passed: items are in stock and the total is correct."
+        elif len({finding.code for finding in findings}) == 1:
+            reasoning = f"Approved with one minor point: {details}"
         else:
-            reasoning = "No problems found, but the amount needs a person's review."
+            decision = Decision.ESCALATE
+            reasoning = f"Several unusual points together need a person's review: {details}"
         return ApprovalDraft(
-            decision=case.allowed,
+            decision=decision,
             reasoning=reasoning,
             cited_findings=tuple(finding.code for finding in findings),
         )

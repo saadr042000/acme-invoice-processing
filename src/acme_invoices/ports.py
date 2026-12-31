@@ -7,6 +7,7 @@ from typing import Protocol
 from acme_invoices.domain.models import (
     ApprovalCase,
     ApprovalDraft,
+    CatalogueItem,
     Document,
     ExtractedInvoice,
     PaymentStatus,
@@ -34,8 +35,8 @@ class Critic(Protocol):
 
 
 class Inventory(Protocol):
-    def stock_of(self, item: str) -> int | None:
-        """Return units in stock, or None if the item is unknown."""
+    def find(self, item: str) -> CatalogueItem | None:
+        """Return the item, or None if it is unknown."""
         ...
 
 

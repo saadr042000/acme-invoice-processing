@@ -1,10 +1,13 @@
-"""The mock payment API supplied with the brief."""
+"""The mock payment API from the brief.
+
+The brief's version prints a message. Here the command line shows it instead, so that it
+appears under the right invoice.
+"""
 
 from decimal import Decimal
 
 
 def mock_payment(vendor: str, amount: Decimal) -> dict[str, str]:
-    print(f"Paid {amount} to {vendor}")
     return {"status": "success"}
 
 

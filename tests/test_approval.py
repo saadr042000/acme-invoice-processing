@@ -105,3 +105,21 @@ def test_offline_agents_explain_every_finding(
     )
     assert decision.cited_findings == ("F0",)
     assert len(decision.critique_rounds) == 1
+
+
+@pytest.mark.parametrize(
+    ("codes", "expected"),
+    [
+        (("PRICE_DIFFERS",), Decision.APPROVE),
+        (("PRICE_DIFFERS", "PRICE_DIFFERS"), Decision.APPROVE),  # one kind of problem
+        (("PRICE_DIFFERS", "NEAR_LIMIT"), Decision.ESCALATE),
+    ],
+)
+def test_offline_approver_escalates_when_unusual_points_combine(
+    codes: tuple[str, ...], expected: Decision, make_invoice: MakeInvoice
+) -> None:
+    findings = tuple(Finding(code=c, severity=Severity.NOTE, message=c) for c in codes)
+    report = ValidationReport(findings=findings, computed_total=Decimal(500))
+    decision = approve(make_invoice(), report, OfflineApprover(), OfflineCritic(), Policy())
+    assert decision.decision is expected
+    assert all(code in decision.reasoning for code in codes)

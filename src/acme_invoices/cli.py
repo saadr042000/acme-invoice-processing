@@ -7,6 +7,7 @@ import os
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 from acme_invoices.adapters.mock_bank import MockBank
@@ -15,7 +16,7 @@ from acme_invoices.adapters.readers import FileReader
 from acme_invoices.adapters.sqlite import SqliteInventory, SqliteLedger
 from acme_invoices.agents.offline import OfflineApprover, OfflineCritic, OfflineExtractor
 from acme_invoices.domain.errors import SetupError
-from acme_invoices.domain.models import Outcome, RunResult
+from acme_invoices.domain.models import Decision, Outcome, RunResult
 from acme_invoices.orchestrator import Pipeline, Services
 
 
@@ -25,6 +26,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Process an invoice, or every invoice in a folder."
     )
     parser.add_argument("--invoice_path", type=Path, required=True, help="a file or a folder")
+    parser.add_argument(
+        "--details", action="store_true", help="show every stage when processing a folder"
+    )
     parser.add_argument("--inventory_db", type=Path, default=Path("inventory.db"))
     parser.add_argument("--ledger_db", type=Path, default=Path("ledger.db"))
     parser.add_argument("--log_file", type=Path, default=Path("logs/pipeline.jsonl"))
@@ -56,7 +60,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         results = []
         for path in paths:
             results.append(pipeline.process(path))
-            _show(results[-1])
+            if len(paths) == 1 or args.details:
+                _show(results[-1])
     finally:
         logging.getLogger("acme_invoices").removeHandler(handler)
         handler.close()
@@ -90,17 +95,32 @@ def _show(result: RunResult) -> None:
     if result.decision:
         rounds = len(result.decision.critique_rounds)
         print(f"3 Approval    {result.decision.decision} after {rounds} review round(s)")
+        print(f"4 Payment     {_payment(result)}")
     print(f"\nResult: {result.outcome}\nReason: {result.reason}\nRun ID: {result.run_id}")
+
+
+def _payment(result: RunResult) -> str:
+    if result.outcome is Outcome.PAID and result.invoice:
+        return f"Paid {result.invoice.total} to {result.invoice.vendor_name}"
+    approved = result.decision is not None and result.decision.decision is Decision.APPROVE
+    return "not completed" if approved else "not attempted"
 
 
 def _show_summary(results: list[RunResult]) -> None:
     width = max(len(result.source_name) for result in results)
-    print(f"\n{'=' * 72}\nSummary of {len(results)} files\n")
+    print(f"\nSummary of {len(results)} files\n")
+    print(f"{'File':<{width}}  {'Result':<14}  {'Amount':>14}  Reason")
     for result in results:
-        print(f"{result.source_name:<{width}}  {result.outcome:<14}  {result.reason}")
+        invoice = result.invoice
+        has_total = invoice is not None and invoice.total is not None
+        amount = f"{invoice.total:,.2f} {invoice.currency}" if invoice and has_total else "-"
+        print(f"{result.source_name:<{width}}  {result.outcome:<14}  {amount:>14}  {result.reason}")
     print()
     for outcome in Outcome:
-        print(f"{outcome:<14}  {sum(result.outcome is outcome for result in results)}")
+        print(f"{outcome:<14}  {sum(result.outcome is outcome for result in results):>3}")
+    # Only USD invoices can be paid, so the amounts can be added up.
+    paid = [r.invoice.total for r in results if r.outcome is Outcome.PAID and r.invoice]
+    print(f"\nTotal paid: {sum((total for total in paid if total), Decimal(0)):,.2f} USD")
 
 
 class _JsonFormatter(logging.Formatter):

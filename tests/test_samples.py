@@ -41,11 +41,15 @@ FIELDS = {
     "invoice_1016.json": ("Widgets Inc.", "2026-02-27", 3, "3233.00"),
 }
 FINDINGS = {
-    "invoice_1002.txt": ["OVER_STOCK"],
-    "invoice_1003.txt": ["OUT_OF_STOCK", "UNCLEAR_DUE_DATE"],
+    "invoice_1004_revised.json": ["REVISION_ONLY"],
+    "invoice_1010.txt": ["PRICE_DIFFERS"],
+    "invoice_1012.pdf": ["NEAR_LIMIT", "SCAN_CORRECTED"],
+    "invoice_1012.txt": ["NEAR_LIMIT", "SCAN_CORRECTED"],
+    "invoice_1002.txt": ["OVER_STOCK", "TERMS_MISMATCH"],
+    "invoice_1003.txt": ["OUT_OF_STOCK", "NO_CATALOGUE_PRICE", "UNCLEAR_DUE_DATE"],
     "invoice_1005.json": ["OVER_STOCK"],
     "invoice_1007.csv": ["OVER_STOCK", "OVER_STOCK", "TOTAL_MISMATCH"],
-    "invoice_1008.txt": ["UNKNOWN_ITEM", "UNKNOWN_ITEM"],
+    "invoice_1008.txt": ["UNKNOWN_ITEM", "UNKNOWN_ITEM", "NEAR_LIMIT"],
     "invoice_1009.json": [
         "MISSING_VENDOR",
         "INVALID_QUANTITY",
@@ -92,18 +96,7 @@ def test_findings(name: str, inventory: SqliteInventory, ledger: SqliteLedger) -
     assert [finding.code for finding in report.findings] == FINDINGS.get(name, [])
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        pytest.param(
-            name,
-            marks=pytest.mark.xfail(strict=True, reason="needs the NOTE rules of step 3"),
-        )
-        if "1012" in name
-        else name
-        for name in EXPECTED
-    ],
-)
+@pytest.mark.parametrize("name", EXPECTED)
 def test_outcomes(name: str, inventory: SqliteInventory, ledger: SqliteLedger) -> None:
     assert _process(name, inventory, ledger).outcome == EXPECTED[name][0]
 

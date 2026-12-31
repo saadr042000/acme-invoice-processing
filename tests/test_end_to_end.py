@@ -34,18 +34,18 @@ def _runs() -> list[tuple[str, str]]:
 def test_pays_a_clean_invoice_once(capsys: pytest.CaptureFixture[str]) -> None:
     assert _run(INVOICES / "invoice_1001.txt") == 0
     output = capsys.readouterr().out
-    assert "Paid 5000.00 to Widgets Inc." in output
+    assert "4 Payment     Paid 5000.00 to Widgets Inc." in output
     assert "Result: PAID" in output
 
     assert _run(INVOICES / "invoice_1001.txt") == 0
-    assert "Paid" not in capsys.readouterr().out
+    assert "4 Payment     not attempted" in capsys.readouterr().out
     assert _runs() == [("PAID", ""), ("REJECTED", "DUPLICATE")]
 
 
 def test_rejects_a_suspicious_invoice(capsys: pytest.CaptureFixture[str]) -> None:
     assert _run(INVOICES / "invoice_1003.txt") == 0
     assert "Paid" not in capsys.readouterr().out
-    assert _runs() == [("REJECTED", "OUT_OF_STOCK,UNCLEAR_DUE_DATE")]
+    assert _runs() == [("REJECTED", "OUT_OF_STOCK,NO_CATALOGUE_PRICE,UNCLEAR_DUE_DATE")]
 
 
 def test_processes_a_folder_and_pays_each_invoice_once(
@@ -53,14 +53,21 @@ def test_processes_a_folder_and_pays_each_invoice_once(
 ) -> None:
     assert _run(INVOICES) == 0
     output = capsys.readouterr().out
-    paid = [row for row in output.splitlines() if row.startswith("Paid ")]
-    assert len(paid) == len(set(paid)) == 7
+    assert "Total paid: 26,325.00 USD" in output
+    assert "1 Ingestion" not in output  # details are optional for a folder
     assert "Summary of 20 files" in output
 
     results = dict(zip(sorted(p.name for p in INVOICES.iterdir()), _runs(), strict=True))
     assert results["invoice_1004_revised.json"] == ("PENDING_REVIEW", "REVISION")
+    assert results["invoice_1012.pdf"] == ("PENDING_REVIEW", "NEAR_LIMIT,SCAN_CORRECTED")
+    assert results["invoice_1012.txt"][0] == "REJECTED"
     assert results["invoice_1011.txt"] == ("REJECTED", "DUPLICATE")
     assert results["invoice_1013.pdf"][0] == "REJECTED"
+
+
+def test_details_show_every_stage_for_a_folder(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([f"--invoice_path={INVOICES}", "--details"]) == 0
+    assert capsys.readouterr().out.count("1 Ingestion") == 20
 
 
 def test_one_bad_file_does_not_stop_a_folder(
@@ -92,12 +99,12 @@ def test_logs_are_json_without_invoice_text(workspace: Path) -> None:
 def test_an_unexpected_error_is_recorded_and_not_leaked(
     workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def broken(self: SqliteInventory, item: str) -> int:
+    def broken(self: SqliteInventory, item: str) -> None:
         if not item:
-            return 0
+            return
         raise RuntimeError("secret detail")
 
-    monkeypatch.setattr(SqliteInventory, "stock_of", broken)
+    monkeypatch.setattr(SqliteInventory, "find", broken)
     assert _run(INVOICES / "invoice_1001.txt") == 1
     assert _runs() == [("FAILED", "")]
     log = (workspace / "logs" / "pipeline.jsonl").read_text()

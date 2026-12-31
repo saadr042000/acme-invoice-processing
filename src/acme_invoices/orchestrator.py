@@ -116,7 +116,12 @@ class Pipeline:
         return {"invoice": invoice}
 
     def _validate(self, state: State) -> State:
-        report = validate(state["invoice"], self._services.inventory, self._services.ledger)
+        report = validate(
+            state["invoice"],
+            self._services.inventory,
+            self._services.ledger,
+            self._services.policy,
+        )
         _log(state["run_id"], "validation", findings=[f.code for f in report.findings])
         return {"report": report}
 
