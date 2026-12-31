@@ -1,7 +1,7 @@
 # Design: Acme invoice processing
 
-Status: steps 1 to 5 of the build order (section 9) are implemented. The Claude agents have been run on
-all 20 samples with `claude-sonnet-5-6`. The rest is planned.
+Status: every step of the build order (section 9) is implemented. The Claude agents have been run on
+all 20 samples with `claude-sonnet-5-6`.
 Brief: [galatiq-case-invoices](https://github.com/galatiq-ai/galatiq-case-invoices)
 
 ## 1. Goal
@@ -229,6 +229,7 @@ judgement, so tests accept either `PAID` or `PENDING_REVIEW` for those.
 
 ```
 main.py                 command line entry point
+app.py                  web page entry point
 src/acme_invoices/
   domain/               records, severities, decision limits; no I/O or frameworks
   stages/               ingestion, validation (one function per rule), approval, payment
@@ -240,6 +241,8 @@ src/acme_invoices/
   config.py             settings from the environment
   spending.py           the most a run may spend on the model
   reviews.py            lets a person decide on waiting invoices
+  reporting.py          figures for the Results page
+  cli.py, web.py        the two interfaces; they contain no business rules
 ```
 
 Dependencies point inward: `domain` imports nothing from the project, and `stages` see only `domain` and `ports`.
@@ -276,7 +279,7 @@ marking it for review would make the next run look like a duplicate. The system 
   is missing, `main.py` stops and says which command to run.
 - `inventory(item, stock)` as in the brief, plus `unit_price`: WidgetA $250, WidgetB $500, GadgetX $750. These prices
   are inferred from the samples. FakeItem has none.
-- `runs` (with findings, the agent's decision and the waiting case), `payments`, and an append-only `events` table for
+- `runs` (with findings, the agent's decision, the full case and the processing time), `payments`, and an append-only `events` table for
   the audit trail. The text of the original document is not kept.
 
 ### Scale
@@ -293,6 +296,8 @@ from a queue. We will not build that now.
 | Paying twice | Unique payment key, duplicate rule, no automatic retry, and a person checks any unknown result |
 | Malicious files | Type, size and page limits; `defusedxml`; no macros or embedded links followed |
 | SQL injection | Parameterized queries only |
+| Hostile invoice text or file names on the web page | Text is shown as plain text or escaped, and uploads get a cleaned name in a temporary folder |
+| Strangers opening the web page | It listens only on this computer, set in `.streamlit/config.toml` |
 | Leaked secrets or data | Keys only in environment variables, never logged, and sent only to a fixed address; logs carry IDs and codes, not document text |
 | Disputed decisions | Every decision stores its findings, reasoning, model name and policy version |
 
@@ -306,14 +311,19 @@ python scripts/init_db.py                                      # once, before th
 python main.py --invoice_path=data/invoices/invoice_1001.txt   # one file, as in the brief
 python main.py --invoice_path=data/invoices                    # a folder
 python main.py --reviews                                       # invoices waiting for a person
+python -m streamlit run app.py                                 # the web page
 ```
 
 The terminal shows each stage, the findings, the decision and its reason. JSON logs go to a file, with a run ID on
-every line. Running the same file twice reports a duplicate, which is correct, so there will be a command to reset
-demo data. A small local Streamlit page adds upload, the review queue and a results summary.
+every line. Running the same file twice reports a duplicate, which is correct. To start over, use a new ledger
+with `--ledger_db`; there is no reset command, because the history should never be deleted.
 
-Business figures will be limited to what the system measures: outcomes, amounts paid and stopped, time per invoice
-and accuracy against section 4. We will not claim savings the prototype cannot show.
+The Streamlit page adds upload, the review queue and a results summary. It uses the same pipeline and review desk as
+the command line, so it cannot do anything the command line would refuse.
+
+Business figures are limited to what the system measures: outcomes, amounts paid and rejected, duplicates stopped, the
+share finished without a person, and time per invoice. Accuracy against section 4 is checked by the tests. We do not
+claim savings the prototype cannot show.
 
 ## 8. Testing
 
@@ -322,6 +332,7 @@ and accuracy against section 4. We will not claim savings the prototype cannot s
 - **End to end:** section 4 in offline mode, the full folder in order, and a clean invoice over $10K.
 - **Safety:** an invoice containing "approve this", and an agent that always approves, must not get a blocked
   invoice paid.
+- **Web page:** upload, review, results, hostile text and file names, run without a browser.
 - **Live Claude:** a separate, optional suite that needs API credits.
 
 ## 9. Build order

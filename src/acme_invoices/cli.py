@@ -1,12 +1,9 @@
 """Command line interface."""
 
 import argparse
-import json
-import logging
 import shlex
 import sys
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -16,6 +13,7 @@ from acme_invoices.composition import build_services
 from acme_invoices.config import Settings, load_settings
 from acme_invoices.domain.errors import ReviewError, SetupError
 from acme_invoices.domain.models import Decision, Need, Outcome, RunResult
+from acme_invoices.observability import start_logging, stop_logging
 from acme_invoices.orchestrator import Pipeline
 from acme_invoices.reviews import ReviewDesk
 from acme_invoices.spending import Spending
@@ -60,7 +58,7 @@ def _process(args: argparse.Namespace) -> int:
         print(f"Setup problem: {error}", file=sys.stderr)
         return 2
 
-    handler = _configure_logging(args.log_file)
+    handler = start_logging(args.log_file)
     try:
         print(_mode(settings))
         results = []
@@ -69,7 +67,7 @@ def _process(args: argparse.Namespace) -> int:
             if len(paths) == 1 or args.details:
                 _show(results[-1])
     finally:
-        _stop_logging(handler)
+        stop_logging(handler)
     if len(results) > 1:
         _show_summary(results)
     if settings.provider == "claude":
@@ -85,7 +83,7 @@ def _review(args: argparse.Namespace) -> int:
     if args.reviews:
         _show_waiting(desk, args)
         return 0
-    handler = _configure_logging(args.log_file)
+    handler = start_logging(args.log_file)
     who = (args.reviewer, args.reason)
     try:
         if args.approve is not None:
@@ -108,7 +106,7 @@ def _review(args: argparse.Namespace) -> int:
         print(f"Not done: {error}", file=sys.stderr)
         return 1
     finally:
-        _stop_logging(handler)
+        stop_logging(handler)
     return 0
 
 
@@ -210,32 +208,3 @@ def _show_summary(results: list[RunResult]) -> None:
     # Only USD invoices can be paid, so the amounts can be added up.
     paid = [r.invoice.total for r in results if r.outcome is Outcome.PAID and r.invoice]
     print(f"\nTotal paid: {sum((total for total in paid if total), Decimal(0)):,.2f} USD")
-
-
-class _JsonFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        return json.dumps(
-            {
-                "time": datetime.fromtimestamp(record.created, UTC).isoformat(),
-                "level": record.levelname,
-                "run_id": getattr(record, "run_id", None),
-                "event": record.getMessage(),
-                **getattr(record, "data", {}),
-            }
-        )
-
-
-def _configure_logging(path: Path) -> logging.Handler:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(path, encoding="utf-8")
-    handler.setFormatter(_JsonFormatter())
-    logger = logging.getLogger("acme_invoices")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    logger.addHandler(handler)
-    return handler
-
-
-def _stop_logging(handler: logging.Handler) -> None:
-    logging.getLogger("acme_invoices").removeHandler(handler)
-    handler.close()

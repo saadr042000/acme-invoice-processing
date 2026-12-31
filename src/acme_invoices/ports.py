@@ -14,10 +14,12 @@ from acme_invoices.domain.models import (
     CatalogueItem,
     CritiqueRound,
     Document,
+    Event,
     ExtractedInvoice,
     Finding,
     PaymentStatus,
     PriorInvoice,
+    RunRecord,
     RunResult,
     ValidationReport,
     VendorHistory,
@@ -94,6 +96,14 @@ class Ledger(Protocol):
         ...
 
     def waiting(self) -> tuple[WaitingInvoice, ...]: ...
+
+    def runs(self) -> tuple[RunRecord, ...]:
+        """Every saved run, newest first."""
+        ...
+
+    def events(self, run_id: str) -> tuple[Event, ...]:
+        """What happened to a run, oldest first."""
+        ...
 
     def reject(self, run_id: str, actor: str, reason: str) -> bool:
         """Close a waiting run. Return False if it is closed or has an unresolved payment."""

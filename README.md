@@ -3,7 +3,7 @@
 A multi-agent prototype that reads an invoice, validates it against inventory, decides whether to approve it, and
 makes a mock payment. Built for the [Galatiq case](https://github.com/galatiq-ai/galatiq-case-invoices).
 
-**Status:** step 5 of 6. All four stages run end to end, and all 20 sample files (PDF, TXT, JSON, CSV and XML) can be
+**Status:** all six build steps are done. The four stages run end to end, and all 20 sample files (PDF, TXT, JSON, CSV and XML) can be
 read. In offline mode, every sample produces its [expected result](data/expected_outcomes.json). With
 Claude (`claude-sonnet-5-6`), all 20 reached an accepted result on 30 December 2026. A model's answers can vary between
 runs.
@@ -20,7 +20,24 @@ pip install -e ".[dev]"
 python scripts/init_db.py
 ```
 
-## Run
+## Web page
+
+```bash
+python -m streamlit run app.py
+```
+
+Run it from the project folder. It opens in your browser and has three pages:
+
+- **Process:** upload invoices or pick the samples, and see what each stage found.
+- **Review:** approve or reject the invoices that wait for a person.
+- **Results:** amounts paid and rejected, and the full history of every invoice.
+
+![The Results page](docs/images/results.jpg)
+
+Only this computer can open the page, because it has no user accounts. To use another ledger:
+`python -m streamlit run app.py -- --ledger_db=demo.db`
+
+## Command line
 
 ```bash
 python main.py --invoice_path=data/invoices/invoice_1001.txt   # one file
@@ -29,7 +46,7 @@ python main.py --invoice_path=data/invoices                    # a folder, with 
 # Add --details to see every stage for a folder.
 ```
 
-Running the same invoice again is rejected as a duplicate. To start over, delete `ledger.db`. JSON logs are written to
+Running the same invoice again is rejected as a duplicate. To start over, use a new ledger with `--ledger_db=demo.db`. JSON logs are written to
 `logs/pipeline.jsonl`. The exit code is 0 for any business result, 1 for a failure and 2 for a setup problem.
 
 ### Invoices that wait for a person
