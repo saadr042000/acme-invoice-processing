@@ -14,11 +14,13 @@ from pydantic import ValidationError
 from acme_invoices.domain.errors import SetupError
 from acme_invoices.domain.models import (
     CatalogueItem,
+    Event,
     Need,
     Outcome,
     PaymentStatus,
     PriorInvoice,
     PriorState,
+    RunRecord,
     RunResult,
     VendorHistory,
     WaitingInvoice,
@@ -111,10 +113,12 @@ class SqliteLedger:
                     source_name TEXT NOT NULL, source_sha256 TEXT,
                     vendor_key TEXT, invoice_number TEXT, fingerprint TEXT,
                     outcome TEXT NOT NULL, reason TEXT NOT NULL,
-                    findings TEXT NOT NULL, decision TEXT, case_file TEXT)"""
+                    findings TEXT NOT NULL, decision TEXT, case_file TEXT, seconds REAL)"""
             )
-            if "case_file" not in {row[1] for row in db.execute("PRAGMA table_info(runs)")}:
-                db.execute("ALTER TABLE runs ADD COLUMN case_file TEXT")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            for name, kind in (("case_file", "TEXT"), ("seconds", "REAL")):  # added later
+                if name not in columns:
+                    db.execute(f"ALTER TABLE runs ADD COLUMN {name} {kind}")
             db.execute("CREATE INDEX IF NOT EXISTS runs_key ON runs (vendor_key, invoice_number)")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS payments (
@@ -174,10 +178,9 @@ class SqliteLedger:
         invoice = result.invoice
         key = (invoice.key if invoice else None) or (None, None)
         findings = result.report.findings if result.report else ()
-        waiting = result.outcome is Outcome.PENDING_REVIEW
         with _connect(self._path) as db:
             saved = db.execute(
-                """INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT (run_id) DO UPDATE SET
                      outcome = excluded.outcome, reason = excluded.reason
                    WHERE runs.outcome = ?""",
@@ -193,12 +196,15 @@ class SqliteLedger:
                     json.dumps([finding.model_dump(mode="json") for finding in findings]),
                     result.decision.model_dump_json() if result.decision else None,
                     # The original document is not kept, only what was read from it.
-                    result.model_dump_json(exclude={"invoice": {"source_text"}})
-                    if waiting
-                    else None,
+                    result.model_dump_json(exclude={"invoice": {"source_text"}}),
+                    result.seconds,
                     Outcome.PENDING_REVIEW,
                 ),
             )
+            if result.seconds is not None:  # known only at the end, after a payment closed the run
+                db.execute(
+                    "UPDATE runs SET seconds = ? WHERE run_id = ?", (result.seconds, result.run_id)
+                )
             if saved.rowcount:
                 actor = result.decision.decided_by if result.decision else "system"
                 _add_event(db, result.run_id, result.outcome, actor, result.reason)
@@ -267,6 +273,48 @@ class SqliteLedger:
                 case=_read_case(case_file),
             )
             for run_id, recorded_at, source_name, reason, case_file, unresolved in rows
+        )
+
+    def runs(self) -> tuple[RunRecord, ...]:
+        with _connect(self._path) as db:
+            rows = db.execute(
+                """SELECT run_id, recorded_at, source_name, outcome, reason, seconds, case_file,
+                     EXISTS (SELECT 1 FROM events
+                             WHERE events.run_id = runs.run_id AND actor LIKE 'human:%')
+                   FROM runs ORDER BY recorded_at DESC, rowid DESC"""
+            ).fetchall()
+        return tuple(
+            RunRecord(
+                run_id=run_id,
+                recorded_at=recorded_at,
+                source_name=source_name,
+                outcome=outcome,
+                reason=reason,
+                seconds=seconds,
+                by_person=by_person,
+                case=_read_case(case_file),
+            )
+            for (
+                run_id,
+                recorded_at,
+                source_name,
+                outcome,
+                reason,
+                seconds,
+                case_file,
+                by_person,
+            ) in rows
+        )
+
+    def events(self, run_id: str) -> tuple[Event, ...]:
+        with _connect(self._path) as db:
+            rows = db.execute(
+                "SELECT at, event, actor, reason FROM events WHERE run_id = ? ORDER BY id",
+                (run_id,),
+            ).fetchall()
+        return tuple(
+            Event(at=at, event=event, actor=actor, reason=reason)
+            for at, event, actor, reason in rows
         )
 
     def reject(self, run_id: str, actor: str, reason: str) -> bool:

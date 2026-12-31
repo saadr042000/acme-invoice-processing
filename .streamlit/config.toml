@@ -1,0 +1,13 @@
+[server]
+address = "localhost"  # only this computer can open the page, since there are no user accounts
+maxUploadSize = 10  # MB, the same limit as the file reader
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = "none"  # details go to the terminal, not to the page
+toolbarMode = "minimal"
+
+[theme]
+primaryColor = "#1f5fbf"

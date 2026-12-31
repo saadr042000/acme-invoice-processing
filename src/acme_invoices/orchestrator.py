@@ -1,6 +1,7 @@
 """Connect the four stages. The only module that uses LangGraph."""
 
 import logging
+import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -94,6 +95,7 @@ class Pipeline:
 
     def _run(self, current: str, path: Path) -> RunResult:
         state: State = {"run_id": current, "path": path}
+        started = time.monotonic()
         try:
             for snapshot in self._graph.stream(state, stream_mode="values"):
                 state = cast(State, snapshot)
@@ -114,7 +116,9 @@ class Pipeline:
             )
             state["outcome"] = Outcome.FAILED
             state["reason"] = "Internal error. See the log."
-        result = _result(state, state["outcome"], state["reason"])
+        result = _result(state, state["outcome"], state["reason"]).model_copy(
+            update={"seconds": time.monotonic() - started}
+        )
         self._services.ledger.record_run(result)
         log_event(logger, "finished", outcome=result.outcome)
         return result

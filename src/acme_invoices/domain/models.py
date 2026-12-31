@@ -257,6 +257,7 @@ class RunResult(Record):
     invoice: ExtractedInvoice | None = None
     report: ValidationReport | None = None
     decision: ApprovalDecision | None = None
+    seconds: float | None = None  # how long the pipeline took
 
 
 class Need(StrEnum):
@@ -273,3 +274,23 @@ class WaitingInvoice(Record):
     reason: str
     need: Need
     case: RunResult | None  # None if it was saved by an older version
+
+
+class RunRecord(Record):
+    """A saved run with its latest outcome, which a person may have changed since."""
+
+    run_id: str
+    recorded_at: datetime
+    source_name: str
+    outcome: Outcome
+    reason: str
+    seconds: float | None
+    by_person: bool  # a person took part in the outcome
+    case: RunResult | None  # as the pipeline left it, or None if saved by an older version
+
+
+class Event(Record):
+    at: datetime
+    event: str
+    actor: str
+    reason: str
