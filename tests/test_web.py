@@ -49,6 +49,12 @@ def _process(app: AppTest, *names: str) -> None:
     assert not app.exception
 
 
+def _process_again(app: AppTest, name: str) -> None:
+    _go(app, "Process")
+    _process(app, name)
+    _go(app, "Review")
+
+
 def _upload(app: AppTest, name: str, content: bytes) -> None:
     app.file_uploader(key="uploads").upload(name, content).run()
     app.button(key="process").click().run()
@@ -115,9 +121,28 @@ def test_a_person_can_approve_and_the_queue_updates() -> None:
     )
 
 
-def test_an_invoice_that_cannot_be_paid_only_offers_reject() -> None:
+def test_the_amount_to_pay_is_shown_before_approving() -> None:
+    app = _open()
+    _process(app, "invoice_1004.json")
+    _process(app, "invoice_1004_revised.json")
+    _go(app, "Review")
+    assert _plain("Approving pays 4,050.00 USD.") in _text(app)
+    _decide(app, "yes")
+    assert "approved and paid" in _text(app)
+    _process_again(app, "invoice_1014.xml")
+    assert _plain("Approving pays 4,537.50 USD.") in _text(app)
+    _decide(app, "yes")
+    _go(app, "Results")
+    assert {tile.label: tile.value for tile in app.metric}["Paid"] == "$10,477.50"
+
+
+def test_an_invoice_without_its_details_can_only_be_rejected(workspace: Path) -> None:
     app = _open()
     _process(app, "invoice_1014.xml")
+    db = sqlite3.connect(workspace / "ledger.db")
+    db.execute("UPDATE runs SET case_file = NULL")
+    db.commit()
+    db.close()
     _go(app, "Review")
     app.text_input(key="reviewer").set_value("Dana").run()
     (waiting,) = SqliteLedger(Path("ledger.db")).waiting()

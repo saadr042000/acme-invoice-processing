@@ -45,13 +45,18 @@ FIELDS = {
 FINDINGS = {
     "invoice_1004_revised.json": ["REVISION_ONLY"],
     "invoice_1010.txt": ["PRICE_DIFFERS"],
-    "invoice_1012.pdf": ["NEAR_LIMIT", "SCAN_CORRECTED"],
-    "invoice_1012.txt": ["NEAR_LIMIT", "SCAN_CORRECTED"],
+    "invoice_1012.pdf": ["UNKNOWN_VENDOR", "NEAR_LIMIT", "SCAN_CORRECTED"],
+    "invoice_1012.txt": ["UNKNOWN_VENDOR", "NEAR_LIMIT", "SCAN_CORRECTED"],
     "invoice_1002.txt": ["OVER_STOCK", "TERMS_MISMATCH"],
-    "invoice_1003.txt": ["OUT_OF_STOCK", "NO_CATALOGUE_PRICE", "UNCLEAR_DUE_DATE"],
+    "invoice_1003.txt": [
+        "VENDOR_BLOCKED",
+        "OUT_OF_STOCK",
+        "NO_CATALOGUE_PRICE",
+        "UNCLEAR_DUE_DATE",
+    ],
     "invoice_1005.json": ["OVER_STOCK"],
     "invoice_1007.csv": ["OVER_STOCK", "OVER_STOCK", "TOTAL_MISMATCH"],
-    "invoice_1008.txt": ["UNKNOWN_ITEM", "UNKNOWN_ITEM", "NEAR_LIMIT"],
+    "invoice_1008.txt": ["UNKNOWN_VENDOR", "UNKNOWN_ITEM", "UNKNOWN_ITEM", "NEAR_LIMIT"],
     "invoice_1009.json": [
         "MISSING_VENDOR",
         "INVALID_QUANTITY",

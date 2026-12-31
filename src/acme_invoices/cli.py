@@ -78,8 +78,13 @@ def _process(args: argparse.Namespace) -> int:
 
 
 def _review(args: argparse.Namespace) -> int:
-    """Return 0 if the request was carried out, and 1 if not."""
-    desk = ReviewDesk(SqliteLedger(args.ledger_db), MockBank())
+    """Return 0 if the request was carried out, 1 if not and 2 for a setup problem."""
+    try:
+        inventory = SqliteInventory(args.inventory_db)
+    except SetupError as error:
+        print(f"Setup problem: {error}", file=sys.stderr)
+        return 2
+    desk = ReviewDesk(SqliteLedger(args.ledger_db), MockBank(), inventory)
     if args.reviews:
         _show_waiting(desk, args)
         return 0
@@ -136,8 +141,10 @@ def _show_waiting(desk: ReviewDesk, args: argparse.Namespace) -> None:
         if waiting.need is Need.PAYMENT_CHECK:
             print("  To do     Check with the bank, then use --confirm_paid or --confirm_not_paid")
         elif obstacle := desk.obstacle(waiting):
-            print(f"  To do     Use --reject. It cannot be approved: {obstacle}")
+            print(f"  To do     Use --reject. It cannot be approved yet: {obstacle}")
         else:
+            if quote := desk.quote(waiting):
+                print(f"  To pay    {quote.due_usd:,.2f} USD. {quote.explanation}".rstrip())
             print("  To do     Use --approve or --reject")
     print(f"\nWaiting: {len(invoices)}")
     if first := next((w for w in invoices if w.need is Need.DECISION), None):
@@ -205,6 +212,6 @@ def _show_summary(results: list[RunResult]) -> None:
     print()
     for outcome in Outcome:
         print(f"{outcome:<14}  {sum(result.outcome is outcome for result in results):>3}")
-    # Only USD invoices can be paid, so the amounts can be added up.
-    paid = [r.invoice.total for r in results if r.outcome is Outcome.PAID and r.invoice]
+    # Agents only pay whole invoices. A revision or a converted amount waits for a person.
+    paid = [result.total_usd for result in results if result.outcome is Outcome.PAID]
     print(f"\nTotal paid: {sum((total for total in paid if total), Decimal(0)):,.2f} USD")

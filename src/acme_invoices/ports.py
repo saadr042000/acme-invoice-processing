@@ -9,19 +9,23 @@ from typing import Protocol, TypeVar
 from pydantic import BaseModel
 
 from acme_invoices.domain.models import (
+    AgreedPrice,
     ApprovalCase,
     ApprovalDraft,
     CatalogueItem,
     CritiqueRound,
     Document,
     Event,
+    ExchangeRate,
     ExtractedInvoice,
     Finding,
+    Payment,
     PaymentStatus,
     PriorInvoice,
     RunRecord,
     RunResult,
     ValidationReport,
+    Vendor,
     VendorHistory,
     WaitingInvoice,
 )
@@ -67,6 +71,30 @@ class Inventory(Protocol):
         ...
 
 
+class Vendors(Protocol):
+    def vendor(self, name: str) -> Vendor | None:
+        """Return the vendor, or None if it is not on Acme's list."""
+        ...
+
+    def similar_vendors(self, name: str) -> tuple[str, ...]:
+        """Return vendor names that look alike. They are suggestions, not matches."""
+        ...
+
+    def agreed_price(self, vendor: str, item: str) -> AgreedPrice | None:
+        """Return the price agreed with this vendor, or None if there is none."""
+        ...
+
+
+class ExchangeRates(Protocol):
+    def rate(self, currency: str) -> ExchangeRate | None:
+        """Return the USD value of a currency, or None if it is not known."""
+        ...
+
+
+class ReferenceData(Inventory, Vendors, ExchangeRates, Protocol):
+    """Everything that an invoice is checked against."""
+
+
 class Ledger(Protocol):
     def history(self, key: tuple[str, str]) -> tuple[PriorInvoice, ...]: ...
 
@@ -77,17 +105,12 @@ class Ledger(Protocol):
         ...
 
     def begin_payment(
-        self,
-        run_id: str,
-        key: tuple[str, str],
-        amount: Decimal,
-        fingerprint: str,
-        actor: str,
-        reason: str,
+        self, payment: Payment, earlier_payments: int, actor: str, reason: str
     ) -> bool:
         """Claim the payment for a recorded, waiting run.
 
-        Return False if the invoice's payment was already made or started, or if the run is closed.
+        Return False if the run is closed, if a payment for the same invoice number is unresolved,
+        or if the number of earlier payments has changed, since the amount would then be wrong.
         """
         ...
 

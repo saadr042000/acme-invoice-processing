@@ -14,7 +14,7 @@ from acme_invoices.agents.offline import (
 from acme_invoices.agents.tools import investigation_tools
 from acme_invoices.config import Settings
 from acme_invoices.orchestrator import Agents, Services
-from acme_invoices.ports import Inventory, LanguageModel, Ledger
+from acme_invoices.ports import LanguageModel, Ledger, ReferenceData
 from acme_invoices.spending import Spending
 
 
@@ -28,7 +28,9 @@ def offline_agents() -> Agents:
     )
 
 
-def model_agents(model: LanguageModel, name: str, inventory: Inventory, ledger: Ledger) -> Agents:
+def model_agents(
+    model: LanguageModel, name: str, inventory: ReferenceData, ledger: Ledger
+) -> Agents:
     return Agents(
         extractor=RoutedExtractor(LlmExtractor(model)),
         investigator=LlmInvestigator(model, investigation_tools(inventory, ledger)),
@@ -39,7 +41,7 @@ def model_agents(model: LanguageModel, name: str, inventory: Inventory, ledger: 
 
 
 def build_services(
-    settings: Settings, inventory: Inventory, ledger: Ledger, spending: Spending
+    settings: Settings, inventory: ReferenceData, ledger: Ledger, spending: Spending
 ) -> Services:
     if settings.provider == "claude":
         claude = ClaudeModel(settings.api_key, settings.model, spending)

@@ -3,7 +3,7 @@
 import hashlib
 import re
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from typing import Annotated, Literal
 
@@ -75,6 +75,43 @@ class LineItem(Record):
 class CatalogueItem(Record):
     stock: int
     unit_price: Decimal | None  # in USD
+    category: str | None = None
+
+
+class VendorStatus(StrEnum):
+    ACTIVE = "ACTIVE"
+    BLOCKED = "BLOCKED"
+
+
+class Vendor(Record):
+    """An entry in Acme's own vendor list. None means that nothing is agreed."""
+
+    name: str
+    status: VendorStatus
+    currency: str | None
+    payment_terms: str | None
+    categories: tuple[str, ...]
+
+
+class AgreedPrice(Record):
+    unit_price: Decimal
+    currency: str
+
+
+def cents(amount: Decimal) -> Decimal:
+    return amount.quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+
+class ExchangeRate(Record):
+    currency: str
+    usd: Decimal = Field(gt=0)  # value of one unit
+    as_of: date | None = None
+
+    def to_usd(self, amount: Decimal) -> Decimal:
+        return amount if self.currency == "USD" else cents(amount * self.usd)
+
+
+USD = ExchangeRate(currency="USD", usd=Decimal(1))
 
 
 class Correction(Record):
@@ -165,7 +202,9 @@ class Finding(Record):
 
 class ValidationReport(Record):
     findings: tuple[Finding, ...]
-    computed_total: Decimal | None
+    computed_total: Decimal | None  # in the invoice's currency
+    # None if the currency is not supported, or if saved by an older version.
+    rate: ExchangeRate | None = None
 
     @property
     def worst(self) -> Severity | None:
@@ -244,9 +283,25 @@ class PriorState(StrEnum):
     PAYMENT_UNKNOWN = "PAYMENT_UNKNOWN"
 
 
+class PaidAmount(Record):
+    usd: Decimal
+    amount: Decimal  # the same amount in the currency of the invoice
+    currency: str
+
+
 class PriorInvoice(Record):
     fingerprint: str
     state: PriorState
+    paid: PaidAmount | None = None  # only if the state is PAID
+
+
+class Payment(Record):
+    """A payment to make for one run."""
+
+    run_id: str
+    key: tuple[str, str]  # vendor and invoice number
+    fingerprint: str
+    amount: PaidAmount
 
 
 class RunResult(Record):
@@ -258,6 +313,14 @@ class RunResult(Record):
     report: ValidationReport | None = None
     decision: ApprovalDecision | None = None
     seconds: float | None = None  # how long the pipeline took
+
+    @property
+    def total_usd(self) -> Decimal | None:
+        """The invoice total in USD, or None if it is missing or cannot be converted."""
+        if self.invoice is None or self.invoice.total is None:
+            return None
+        rate = USD if self.invoice.is_usd else self.report.rate if self.report else None
+        return rate.to_usd(self.invoice.total) if rate else None
 
 
 class Need(StrEnum):
@@ -286,6 +349,7 @@ class RunRecord(Record):
     reason: str
     seconds: float | None
     by_person: bool  # a person took part in the outcome
+    paid_usd: Decimal  # what this run paid, which is less than the total for a revision
     case: RunResult | None  # as the pipeline left it, or None if saved by an older version
 
 

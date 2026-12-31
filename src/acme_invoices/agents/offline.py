@@ -52,11 +52,11 @@ _TABLE_HEADER = re.compile(r"(?:item|description) qty\b.*", re.IGNORECASE)
 _QTY = r"(?P<qty>-?[\dO]*\d[\dO]*)"
 _LINE = re.compile(
     rf"(?:- )?(?P<item>\S.*?) (?:qty:? ?|x){_QTY} "
-    r"(?:unit price: |@ )?(?P<price>-?\$\S+)(?: ea| each)?",
+    r"(?:unit price: |@ )?(?P<price>-?[$€£]\S+)(?: ea| each)?",
     re.IGNORECASE,
 )
 _TABLE_LINE = re.compile(
-    rf"(?P<item>\S.*?) {_QTY} (?P<price>-?\$\S+) (?P<amount>-?\$\S+)(?: (?P<note>\S.*))?",
+    rf"(?P<item>\S.*?) {_QTY} (?P<price>-?[$€£]\S+) (?P<amount>-?[$€£]\S+)(?: (?P<note>\S.*))?",
     re.IGNORECASE,
 )
 _MAX_LINE_LENGTH = 500
@@ -251,7 +251,7 @@ def _checklist(case: ApprovalCase) -> tuple[ChecklistAnswer, ...]:
     """Answer from the findings. These answers matter only when there are none."""
     invoice, clean = case.invoice, not case.report.findings
     answers = {
-        ChecklistItem.VENDOR: (clean, f"Vendor is {invoice.vendor_name}, with no name change."),
+        ChecklistItem.VENDOR: (clean, f"{invoice.vendor_name} is on the vendor list."),
         ChecklistItem.AMOUNT: (clean, f"Recomputed total is {case.report.computed_total}."),
         ChecklistItem.ITEMS: (clean, "Every item is known and within stock."),
         ChecklistItem.TERMS: (

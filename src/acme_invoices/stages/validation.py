@@ -8,15 +8,20 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from acme_invoices.domain.models import (
+    USD,
+    ExchangeRate,
     ExtractedInvoice,
     Finding,
     PriorState,
     Severity,
     ValidationReport,
+    VendorStatus,
     item_key,
+    vendor_key,
 )
 from acme_invoices.domain.policy import Policy
-from acme_invoices.ports import Inventory, Investigator, Ledger
+from acme_invoices.domain.settlement import quote
+from acme_invoices.ports import ExchangeRates, Investigator, Ledger, ReferenceData
 
 TOLERANCE = Decimal("0.01")
 
@@ -24,9 +29,15 @@ TOLERANCE = Decimal("0.01")
 @dataclass(frozen=True)
 class Context:
     invoice: ExtractedInvoice
-    inventory: Inventory
+    inventory: ReferenceData
     ledger: Ledger
     policy: Policy
+    rate: ExchangeRate | None  # None if the currency is not supported
+
+    @property
+    def total_usd(self) -> Decimal | None:
+        total = self.invoice.total
+        return None if total is None or self.rate is None else self.rate.to_usd(total)
 
 
 Rule = Callable[[Context], Iterator[Finding]]
@@ -46,7 +57,7 @@ def _note(code: str, message: str) -> Finding:
 
 def required_fields(context: Context) -> Iterator[Finding]:
     invoice = context.invoice
-    if not invoice.vendor_name:
+    if not vendor_key(invoice.vendor_name or ""):
         yield _block("MISSING_VENDOR", "The vendor is missing.")
     if not invoice.invoice_number:
         yield _block("MISSING_INVOICE_NUMBER", "The invoice number is missing.")
@@ -54,6 +65,43 @@ def required_fields(context: Context) -> Iterator[Finding]:
         yield _block("MISSING_TOTAL", "The total is missing.")
     if not invoice.lines:
         yield _block("MISSING_LINES", "There are no line items.")
+
+
+def vendor(context: Context) -> Iterator[Finding]:
+    """Compare the vendor with Acme's own list."""
+    invoice = context.invoice
+    name = invoice.vendor_name or ""
+    if not vendor_key(name):
+        return  # already flagged by another rule
+    known = context.inventory.vendor(name)
+    if known is None:
+        similar = context.inventory.similar_vendors(name)
+        hint = f" A similar name is {similar[0]}." if similar else ""
+        yield _hold("UNKNOWN_VENDOR", f"{name} is not on the vendor list.{hint}")
+        return
+    if known.status is VendorStatus.BLOCKED:
+        yield _block("VENDOR_BLOCKED", f"{name} is blocked on the vendor list.")
+    if known.currency and known.currency != invoice.currency.upper():
+        yield _note("VENDOR_CURRENCY", f"{name} bills in {known.currency}, not {invoice.currency}.")
+    if known.payment_terms and invoice.payment_terms:
+        agreed, stated = known.payment_terms, invoice.payment_terms
+        if agreed.casefold() != " ".join(stated.split()).casefold():
+            yield _note("VENDOR_TERMS", f"The terms are {stated}, but {agreed} was agreed.")
+
+
+def item_categories(context: Context) -> Iterator[Finding]:
+    """A vendor billing for something it does not normally supply may be a mistake."""
+    known = context.inventory.vendor(context.invoice.vendor_name or "")
+    if known is None or not known.categories:
+        return
+    for name in {item_key(line.item): line.item for line in context.invoice.lines}.values():
+        found = context.inventory.find(name)
+        if found and found.category and found.category not in known.categories:
+            yield _note(
+                "VENDOR_CATEGORY",
+                f"{name} is in {found.category}, but {known.name} supplies "
+                f"{', '.join(known.categories)}.",
+            )
 
 
 def positive_values(context: Context) -> Iterator[Finding]:
@@ -86,22 +134,30 @@ def stock(context: Context) -> Iterator[Finding]:
 
 
 def prices(context: Context) -> Iterator[Finding]:
-    """Compare prices with the catalogue, which is in USD."""
-    if not context.invoice.is_usd:
-        return
-    billed = {(item_key(line.item), line.unit_price): line.item for line in context.invoice.lines}
+    """Compare with the price agreed with the vendor, or else with the catalogue, in USD."""
+    invoice, rate, policy = context.invoice, context.rate, context.policy
+    if rate is None:
+        return  # already flagged by another rule
+    billed = {(item_key(line.item), line.unit_price): line.item for line in invoice.lines}
     for (_, price), name in billed.items():
         found = context.inventory.find(name)
         if found is None or price <= 0:
             continue  # already flagged by another rule
-        if not found.unit_price:
+        agreed = context.inventory.agreed_price(invoice.vendor_name or "", name)
+        if agreed and agreed.currency == rate.currency:
+            actual, expected, note_above = price, agreed.unit_price, Decimal(0)
+            source = "agreed price"
+        elif found.unit_price:
+            actual, expected = rate.to_usd(price), found.unit_price
+            note_above, source = policy.price_note_above, "catalogue price"
+        else:
             yield _note("NO_CATALOGUE_PRICE", f"{name} has no catalogue price to compare with.")
             continue
-        change = (price - found.unit_price) / found.unit_price
-        detail = f"{name} is billed at {price:.2f}, catalogue price {found.unit_price:.2f}."
-        if change > context.policy.price_hold_above:
+        change = (actual - expected) / expected
+        detail = f"{name} is billed at {actual:.2f}, {source} {expected:.2f}."
+        if change > policy.price_hold_above:
             yield _hold("PRICE_TOO_HIGH", detail)
-        elif abs(change) > context.policy.price_note_above:
+        elif abs(change) > note_above:
             yield _note("PRICE_DIFFERS", detail)
 
 
@@ -119,8 +175,19 @@ def arithmetic(context: Context) -> Iterator[Finding]:
 
 
 def currency(context: Context) -> Iterator[Finding]:
-    if not context.invoice.is_usd:
-        yield _hold("FOREIGN_CURRENCY", f"The currency is {context.invoice.currency}, not USD.")
+    """A person confirms converted amounts, because the stored rate may be out of date."""
+    invoice, rate = context.invoice, context.rate
+    if invoice.is_usd:
+        return
+    if rate is None:
+        supported = ", ".join(("USD", *context.policy.convertible))
+        yield _block(
+            "UNSUPPORTED_CURRENCY", f"{invoice.currency} cannot be paid, only {supported}."
+        )
+        return
+    amount = quote(invoice, rate, ())
+    detail = amount.explanation if amount else f"The currency is {invoice.currency}, not USD."
+    yield _hold("FOREIGN_CURRENCY", detail)
 
 
 def due_date(context: Context) -> Iterator[Finding]:
@@ -145,7 +212,7 @@ def payment_terms(context: Context) -> Iterator[Finding]:
 
 def near_limit(context: Context) -> Iterator[Finding]:
     """Amounts just under the scrutiny limit can be a way to avoid it."""
-    total, policy = context.invoice.total, context.policy
+    total, policy = context.total_usd, context.policy
     if total is not None and policy.near_limit_from <= total <= policy.scrutiny_limit:
         yield _note(
             "NEAR_LIMIT", f"The total is at or just under the {policy.scrutiny_limit:,} limit."
@@ -168,13 +235,20 @@ def prior_invoices(context: Context) -> Iterator[Finding]:
     elif same:
         yield _block("DUPLICATE", "This invoice is already waiting for review.")
     elif history:
-        yield _hold("REVISION", "A different version of this invoice is already on record.")
+        due = quote(context.invoice, context.rate, history)
+        if due and due.earlier_payments:
+            detail = f"A different version of this invoice was paid. {due.explanation}"
+        else:
+            detail = "A different version of this invoice is also waiting for review."
+        yield _hold("REVISION", detail)
     elif context.invoice.revision:
         yield _note("REVISION_ONLY", "This is a revision, but no original is on record.")
 
 
 RULES: tuple[Rule, ...] = (
     required_fields,
+    vendor,
+    item_categories,
     positive_values,
     stock,
     prices,
@@ -190,15 +264,25 @@ RULES: tuple[Rule, ...] = (
 
 def validate(
     invoice: ExtractedInvoice,
-    inventory: Inventory,
+    inventory: ReferenceData,
     ledger: Ledger,
     policy: Policy,
     rules: tuple[Rule, ...] = RULES,
 ) -> ValidationReport:
     """Run every rule, so the report lists all problems and not only the first."""
-    context = Context(invoice, inventory, ledger, policy)
+    rate = conversion_rate(invoice, inventory, policy)
+    context = Context(invoice, inventory, ledger, policy, rate)
     findings = tuple(finding for rule in rules for finding in rule(context))
-    return ValidationReport(findings=findings, computed_total=invoice.computed_total)
+    return ValidationReport(findings=findings, computed_total=invoice.computed_total, rate=rate)
+
+
+def conversion_rate(
+    invoice: ExtractedInvoice, rates: ExchangeRates, policy: Policy
+) -> ExchangeRate | None:
+    if invoice.is_usd:
+        return USD
+    currency = invoice.currency.upper()
+    return rates.rate(currency) if currency in policy.convertible else None
 
 
 def add_investigation(
