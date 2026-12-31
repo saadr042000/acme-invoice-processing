@@ -32,7 +32,7 @@ python -m streamlit run app.py
 Run it from the project folder. It opens in your browser and has three pages:
 
 - **Process:** upload invoices or pick the samples, and see what each stage found.
-- **Review:** approve or reject the invoices that wait for a person.
+- **Review:** approve or reject the invoices that wait for a person. The amount is confirmed before it is paid.
 - **Results:** amounts paid and rejected, and the full history of every invoice.
 
 ![The Results page](docs/images/results.jpg)
