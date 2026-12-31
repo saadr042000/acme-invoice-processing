@@ -72,6 +72,11 @@ class LineItem(Record):
     note: CleanText | None = None
 
 
+class CatalogueItem(Record):
+    stock: int
+    unit_price: Decimal | None  # in USD
+
+
 class Correction(Record):
     """A scanning error repaired while reading, such as the letter O for a zero."""
 

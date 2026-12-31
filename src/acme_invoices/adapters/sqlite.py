@@ -10,6 +10,7 @@ from pathlib import Path
 
 from acme_invoices.domain.errors import SetupError
 from acme_invoices.domain.models import (
+    CatalogueItem,
     Outcome,
     PaymentStatus,
     PriorInvoice,
@@ -60,19 +61,26 @@ class SqliteInventory:
             raise SetupError("Inventory database not found. Run: python scripts/init_db.py")
         self._uri = f"{path.resolve().as_uri()}?mode=ro"
         try:
-            self.stock_of("")
+            self.find("")
         except sqlite3.DatabaseError as error:
-            raise SetupError("The inventory database is not usable. Recreate it.") from error
+            raise SetupError(
+                "The inventory database is out of date or damaged. Run: python scripts/init_db.py"
+            ) from error
 
-    def stock_of(self, item: str) -> int | None:
+    def find(self, item: str) -> CatalogueItem | None:
         name = "".join(item.replace("-", "").split()).lower()
         with _connect(self._uri, uri=True) as db:
             row = db.execute(
-                "SELECT stock FROM inventory "
+                "SELECT stock, unit_price FROM inventory "
                 "WHERE lower(replace(replace(item, ' ', ''), '-', '')) = ?",
                 (name,),
             ).fetchone()
-        return None if row is None else int(row[0] or 0)
+        if row is None:
+            return None
+        stock, price = row
+        return CatalogueItem(
+            stock=stock or 0, unit_price=None if price is None else Decimal(str(price))
+        )
 
 
 class SqliteLedger:

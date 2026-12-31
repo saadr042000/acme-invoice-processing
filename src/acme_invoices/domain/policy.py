@@ -1,4 +1,4 @@
-"""Approval rules. Agents may be stricter than these, never more lenient."""
+"""Business limits and approval rules. Agents may be stricter, never more lenient."""
 
 from dataclasses import dataclass
 from decimal import Decimal
@@ -8,8 +8,12 @@ from acme_invoices.domain.models import Decision, Severity, ValidationReport
 
 @dataclass(frozen=True)
 class Policy:
-    version: str = "1"
+    version: str = "2"  # change this whenever a limit or rule changes
     scrutiny_limit: Decimal = Decimal("10000")
+    near_limit_from: Decimal = Decimal("9000")
+    price_note_above: Decimal = Decimal("0.10")  # difference from catalogue, either way
+    price_hold_above: Decimal = Decimal("0.25")  # overcharge only
+    due_date_tolerance_days: int = 3
     max_revisions: int = 2
 
 

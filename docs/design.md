@@ -1,6 +1,6 @@
 # Design: Acme invoice processing
 
-Status: steps 1 and 2 of the build order (section 9) are implemented. The rest is planned.
+Status: steps 1 to 3 of the build order (section 9) are implemented. The rest is planned.
 Brief: [galatiq-case-invoices](https://github.com/galatiq-ai/galatiq-case-invoices)
 
 ## 1. Goal
@@ -101,8 +101,8 @@ and its evidence:
 | Severity | Meaning | Rules |
 |---|---|---|
 | `BLOCK` | Cannot be paid as submitted | Missing vendor, invoice number, total or lines; quantity or price not above zero; unknown item; zero-stock item; summed quantity over stock; wrong arithmetic (over $0.01); duplicate |
-| `HOLD` | Needs a person's judgement | Currency other than USD; revision of an invoice already on record; missing or unreadable due date; prior payment status unknown |
-| `NOTE` | Unusual, may be acceptable | Price over 10% from catalogue; total from $9,000 to $10,000; due date over 3 days off the stated terms; scanning corrections; revision with no original on record |
+| `HOLD` | Needs a person's judgement | Currency other than USD; revision of an invoice already on record; missing or unreadable due date; price over 25% above catalogue; prior payment status unknown |
+| `NOTE` | Unusual, may be acceptable | Price over 10% from catalogue, or no catalogue price; total from $9,000 to $10,000; due date over 3 days off the stated terms; scanning corrections; revision with no original on record |
 
 A duplicate has the same vendor and invoice number as an earlier invoice that was not rejected, with the same
 content. Different content makes it a revision. Rejected invoices may be resubmitted.
@@ -110,6 +110,8 @@ content. Different content makes it a revision. Rejected invoices may be resubmi
 After the rules, the Investigator looks for what rules miss, such as pressure to pay or a changed company name. It
 has read-only tools: `lookup_item`, `find_similar_items` and `get_vendor_history`. It can add `NOTE` or `HOLD`
 findings, and cannot remove or downgrade any.
+
+Prices are compared only for USD invoices, because the catalogue is in USD.
 
 Due dates are compared with the invoice's own date and not with today's, because every sample is already past due.
 
@@ -140,6 +142,9 @@ These are the most lenient decisions allowed. The agent may always be stricter.
    allowed?
 3. Objections go back to the Approver, for at most two revisions. If they still disagree, the result is `ESCALATE`.
 4. Code applies the limit from the table: `final = stricter_of(agent_decision, allowed_decision)`.
+
+In offline mode, the Approver accepts one kind of `NOTE` with a written reason, and escalates when two or more
+different kinds appear together. A language model weighs them with its own judgement, within the same limits.
 
 **Scrutiny checklist, over $10,000.** The Approver marks each item pass or fail and cites evidence. The Critic checks
 every answer, and any fail or missing answer means `ESCALATE`.
@@ -181,7 +186,7 @@ These are the acceptance tests, for each file processed alone against an empty l
 | 1001, 1004, 1006, 1011, 1015 | `PAID` | Clean |
 | 1004 revised | `PAID` | One note. `PENDING_REVIEW` if the original is on record |
 | 1010 | `PAID` | One note: a $300 rush price against $250, labelled on the invoice |
-| 1012 | `PENDING_REVIEW` | Scanning corrections, just under $10K, changed company name |
+| 1012 | `PENDING_REVIEW` | Scanning corrections and just under $10K; also a changed company name |
 | 1014 | `PENDING_REVIEW` | Euros |
 | 1002, 1005 | `REJECTED` | GadgetX over stock |
 | 1003 | `REJECTED` | Zero-stock item; also pressure to pay and no real due date |
@@ -306,5 +311,6 @@ deployment.
 2. **Wrong totals end in rejection**, even in Acme's favour, because the amount owed is unclear.
 3. **The agent may approve clean invoices over $10K** without a person, since the brief asks for a simulated VP.
 4. **Dates such as 02/03/2026 are read month first**, because Acme is a US company.
-5. **"No internet" does not rule out the Grok API.** The brief asks for both. This question is open with the project
+5. **An overcharge above 25% goes to a person.** The brief sets no price limits. The 10% and 25% levels are our choice.
+6. **"No internet" does not rule out the Grok API.** The brief asks for both. This question is open with the project
    manager. If no outside calls are allowed, we add an adapter for a model running locally.

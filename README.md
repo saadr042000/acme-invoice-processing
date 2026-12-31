@@ -3,9 +3,9 @@
 A multi-agent prototype that reads an invoice, validates it against inventory, decides whether to approve it, and
 makes a mock payment. Built for the [Galatiq case](https://github.com/galatiq-ai/galatiq-case-invoices).
 
-**Status:** step 2 of 6. All four stages run end to end in offline mode, and all 20 sample files (PDF, TXT, JSON, CSV
-and XML) can be read. Offline mode uses fixed rules, not a language model. Checks for unusual prices, terms and
-amounts are not built yet, so INV-1012 is currently paid when it should go to a person.
+**Status:** step 3 of 6. All four stages run end to end in offline mode, and all 20 sample files (PDF, TXT, JSON, CSV
+and XML) can be read. Offline mode uses fixed rules, not a language model. Every sample
+produces its [expected result](data/expected_outcomes.json).
 See the [design](docs/design.md) for the full plan.
 
 ## Setup
@@ -24,6 +24,8 @@ python scripts/init_db.py
 ```bash
 python main.py --invoice_path=data/invoices/invoice_1001.txt   # one file
 python main.py --invoice_path=data/invoices                    # a folder, with a summary
+
+# Add --details to see every stage for a folder.
 ```
 
 Running the same invoice again is rejected as a duplicate. To start over, delete `ledger.db`. JSON logs are written to

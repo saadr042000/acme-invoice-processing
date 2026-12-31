@@ -3,8 +3,10 @@
 Each rule is a function that yields findings. Add one to RULES to extend the checks.
 """
 
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 
 from acme_invoices.domain.models import (
@@ -15,6 +17,7 @@ from acme_invoices.domain.models import (
     ValidationReport,
     item_key,
 )
+from acme_invoices.domain.policy import Policy
 from acme_invoices.ports import Inventory, Ledger
 
 TOLERANCE = Decimal("0.01")
@@ -26,6 +29,7 @@ class Context:
     computed_total: Decimal | None
     inventory: Inventory
     ledger: Ledger
+    policy: Policy
 
 
 Rule = Callable[[Context], Iterator[Finding]]
@@ -37,6 +41,10 @@ def _block(code: str, message: str) -> Finding:
 
 def _hold(code: str, message: str) -> Finding:
     return Finding(code=code, severity=Severity.HOLD, message=message)
+
+
+def _note(code: str, message: str) -> Finding:
+    return Finding(code=code, severity=Severity.NOTE, message=message)
 
 
 def required_fields(context: Context) -> Iterator[Finding]:
@@ -71,13 +79,33 @@ def stock(context: Context) -> Iterator[Finding]:
         quantities[key] = quantities.get(key, Decimal(0)) + line.quantity
     for key, quantity in quantities.items():
         name = names[key]
-        available = context.inventory.stock_of(name)
-        if available is None:
+        found = context.inventory.find(name)
+        if found is None:
             yield _block("UNKNOWN_ITEM", f"{name} is not in the inventory.")
-        elif available <= 0:
+        elif found.stock <= 0:
             yield _block("OUT_OF_STOCK", f"{name} has no stock.")
-        elif quantity > available:
-            yield _block("OVER_STOCK", f"{name}: {quantity} billed, {available} in stock.")
+        elif quantity > found.stock:
+            yield _block("OVER_STOCK", f"{name}: {quantity} billed, {found.stock} in stock.")
+
+
+def prices(context: Context) -> Iterator[Finding]:
+    """Compare prices with the catalogue, which is in USD."""
+    if context.invoice.currency.upper() != "USD":
+        return
+    billed = {(item_key(line.item), line.unit_price): line.item for line in context.invoice.lines}
+    for (_, price), name in billed.items():
+        found = context.inventory.find(name)
+        if found is None or price <= 0:
+            continue  # already flagged by another rule
+        if not found.unit_price:
+            yield _note("NO_CATALOGUE_PRICE", f"{name} has no catalogue price to compare with.")
+            continue
+        change = (price - found.unit_price) / found.unit_price
+        detail = f"{name} is billed at {price:.2f}, catalogue price {found.unit_price:.2f}."
+        if change > context.policy.price_hold_above:
+            yield _hold("PRICE_TOO_HIGH", detail)
+        elif abs(change) > context.policy.price_note_above:
+            yield _note("PRICE_DIFFERS", detail)
 
 
 def arithmetic(context: Context) -> Iterator[Finding]:
@@ -105,6 +133,34 @@ def due_date(context: Context) -> Iterator[Finding]:
         yield _hold("UNCLEAR_DUE_DATE", f"The due date is unclear: {detail}.")
 
 
+def payment_terms(context: Context) -> Iterator[Finding]:
+    """Compare the due date with terms such as "Net 30". Other wording is not checked."""
+    invoice = context.invoice
+    match = re.fullmatch(r"net (\d{1,3})(?: days)?", (invoice.payment_terms or "").lower())
+    if match is None or invoice.invoice_date is None or invoice.due_date is None:
+        return
+    expected = invoice.invoice_date + timedelta(days=int(match[1]))
+    if abs((invoice.due_date - expected).days) > context.policy.due_date_tolerance_days:
+        yield _note(
+            "TERMS_MISMATCH",
+            f"The due date is {invoice.due_date}, but the terms give {expected}.",
+        )
+
+
+def near_limit(context: Context) -> Iterator[Finding]:
+    """Amounts just under the scrutiny limit can be a way to avoid it."""
+    total, policy = context.invoice.total, context.policy
+    if total is not None and policy.near_limit_from <= total <= policy.scrutiny_limit:
+        yield _note(
+            "NEAR_LIMIT", f"The total is at or just under the {policy.scrutiny_limit:,} limit."
+        )
+
+
+def scanning_errors(context: Context) -> Iterator[Finding]:
+    if fields := [correction.field for correction in context.invoice.corrections]:
+        yield _note("SCAN_CORRECTED", f"Scanning errors were repaired in: {', '.join(fields)}.")
+
+
 def prior_invoices(context: Context) -> Iterator[Finding]:
     key = context.invoice.key
     history = context.ledger.history(key) if key else ()
@@ -114,15 +170,21 @@ def prior_invoices(context: Context) -> Iterator[Finding]:
         yield _block("DUPLICATE", "This invoice has already been paid or is under review.")
     elif history:
         yield _hold("REVISION", "A different version of this invoice is already on record.")
+    elif context.invoice.revision:
+        yield _note("REVISION_ONLY", "This is a revision, but no original is on record.")
 
 
 RULES: tuple[Rule, ...] = (
     required_fields,
     positive_values,
     stock,
+    prices,
     arithmetic,
     currency,
     due_date,
+    payment_terms,
+    near_limit,
+    scanning_errors,
     prior_invoices,
 )
 
@@ -131,10 +193,11 @@ def validate(
     invoice: ExtractedInvoice,
     inventory: Inventory,
     ledger: Ledger,
+    policy: Policy,
     rules: tuple[Rule, ...] = RULES,
 ) -> ValidationReport:
     """Run every rule, so the report lists all problems and not only the first."""
-    context = Context(invoice, _computed_total(invoice), inventory, ledger)
+    context = Context(invoice, _computed_total(invoice), inventory, ledger, policy)
     findings = tuple(finding for rule in rules for finding in rule(context))
     return ValidationReport(findings=findings, computed_total=context.computed_total)
 
