@@ -1,24 +1,26 @@
 """Agent roles played by fixed rules. No language model is involved."""
 
 import re
-from datetime import date
-from decimal import Decimal
 
 from pydantic import ValidationError
 
+from acme_invoices.agents.checks import basic_objections
 from acme_invoices.domain.errors import IngestionError
+from acme_invoices.domain.extraction import RawInvoice, RawLine, UnclearValueError, to_invoice
 from acme_invoices.domain.models import (
     ApprovalCase,
     ApprovalDraft,
-    Correction,
+    ChecklistAnswer,
+    ChecklistItem,
+    CritiqueRound,
     Decision,
     Document,
     ExtractedInvoice,
-    LineItem,
+    Finding,
     Severity,
+    ValidationReport,
 )
-from acme_invoices.domain.parsing import parse_date, parse_number
-from acme_invoices.domain.policy import stricter_of
+from acme_invoices.domain.policy import checklist_passed
 
 _LABELS = {
     "number": r"invoice (?:number|no|#)|inv (?:no|#)|invoice",
@@ -64,18 +66,25 @@ class OfflineExtractor:
     """Read common text layouts with patterns. Refuse anything unclear or contradictory."""
 
     def extract(self, document: Document) -> ExtractedInvoice:
-        rows = [" ".join(row.split()) for row in document.text.splitlines()]
-        if any(len(row) > _MAX_LINE_LENGTH for row in rows):
-            raise IngestionError("The document has an unreasonably long line.")
-        reading = _Reading()
-        for row in rows:
-            reading.add(row)
-        if not reading.lines:
-            raise IngestionError("Offline mode cannot read this layout: no line items found.")
+        raw = read_layout(document)
         try:
-            return reading.invoice(document)
+            return to_invoice(document, raw)
+        except UnclearValueError as error:
+            raise IngestionError("Offline mode cannot read an amount on this invoice.") from error
         except ValidationError as error:
             raise IngestionError("The document contains impossible values.") from error
+
+
+def read_layout(document: Document) -> RawInvoice:
+    rows = [" ".join(row.split()) for row in document.text.splitlines()]
+    if any(len(row) > _MAX_LINE_LENGTH for row in rows):
+        raise IngestionError("The document has an unreasonably long line.")
+    reading = _Reading()
+    for row in rows:
+        reading.add(row)
+    if not reading.lines:
+        raise IngestionError("Offline mode cannot read this layout: no line items found.")
+    return reading.invoice()
 
 
 class _Reading:
@@ -83,8 +92,7 @@ class _Reading:
 
     def __init__(self) -> None:
         self.fields: dict[str, str] = {}
-        self.lines: list[LineItem] = []
-        self.corrections: list[Correction] = []
+        self.lines: list[RawLine] = []
         self.vendor_note: str | None = None
         self._in_items = False
         self._open_field: str | None = None  # the field that a following line may continue
@@ -138,76 +146,79 @@ class _Reading:
         item, note = parts["item"], parts.get("note")
         if labelled := re.fullmatch(r"(.+?) \((.+)\)", item):
             item, note = labelled[1], note or labelled[2]
-        field = f"line {len(self.lines) + 1}"
-        amount = parts.get("amount")
-        try:
-            self.lines.append(
-                LineItem(
-                    item=item,
-                    quantity=self._number(f"{field} quantity", parts["qty"]),
-                    unit_price=self._number(f"{field} price", parts["price"]),
-                    amount=self._number(f"{field} amount", amount) if amount else None,
-                    note=note,
+        self.lines.append(
+            RawLine(
+                item=item,
+                quantity=parts["qty"],
+                unit_price=parts["price"],
+                amount=parts.get("amount"),
+                note=note,
+            )
+        )
+
+    def invoice(self) -> RawInvoice:
+        get = self.fields.get
+        sender = get("from", "")
+        return RawInvoice(
+            invoice_number=get("number"),
+            # "From:" names the vendor on a letterhead, but the sender in an email.
+            vendor_name=get("vendor") or (None if "@" in sender else sender or None),
+            vendor_note=self.vendor_note,
+            invoice_date=get("date"),
+            due_date=get("due"),
+            currency=get("currency"),
+            lines=tuple(self.lines),
+            subtotal=get("subtotal"),
+            tax=get("tax"),
+            shipping=get("shipping"),
+            total=get("total"),
+            payment_terms=get("terms"),
+            notes=get("notes"),
+        )
+
+
+_PRESSURE = re.compile(
+    r"\burgent\b|\bpay (?:immediately|now)\b|avoid (?:a )?penalt|final notice|legal action", re.I
+)
+_REDIRECTION = re.compile(
+    r"\b(?:new|changed|updated) (?:bank|account|payment) (?:account|details)|gift card", re.I
+)
+
+
+class OfflineInvestigator:
+    """Look for warning phrases. A language model would also notice subtler signs."""
+
+    def investigate(
+        self, invoice: ExtractedInvoice, report: ValidationReport
+    ) -> tuple[Finding, ...]:
+        concerns = []
+        text = " ".join(invoice.source_text.split())
+        if match := _PRESSURE.search(text):
+            concerns.append(
+                ("PRESSURE_TO_PAY", Severity.HOLD, f'The invoice pushes for payment: "{match[0]}".')
+            )
+        if match := _REDIRECTION.search(text):
+            concerns.append(
+                ("PAYMENT_REDIRECTION", Severity.HOLD, f'Payment may be redirected: "{match[0]}".')
+            )
+        if re.search(r"\bformerly\b", invoice.vendor_note or "", re.I):
+            concerns.append(
+                (
+                    "CHANGED_IDENTITY",
+                    Severity.NOTE,
+                    f"The vendor's name changed {invoice.vendor_note}.",
                 )
             )
-        except ValidationError as error:
-            raise IngestionError("The document contains impossible values.") from error
-
-    def _number(self, field: str, text: str) -> Decimal:
-        repaired = re.sub("O", "0", text, flags=re.IGNORECASE)
-        try:
-            number = parse_number(repaired)
-        except ValueError as error:
-            raise IngestionError("Offline mode cannot read an amount on this invoice.") from error
-        self._note_repair(field, text, repaired)
-        return number
-
-    def _amount(self, name: str) -> Decimal | None:
-        value = self.fields.get(name)
-        return None if value is None else self._number(name, value)
-
-    def _date(self, name: str) -> date | None:
-        text = self.fields.get(name, "")
-        repaired = re.sub(r"(?<=\d)O|O(?=\d)", "0", text, flags=re.IGNORECASE)
-        parsed = parse_date(repaired)
-        if parsed:
-            self._note_repair(name, text, repaired)
-        return parsed
-
-    def _note_repair(self, field: str, original: str, corrected: str) -> None:
-        if original != corrected:
-            self.corrections.append(Correction(field=field, original=original, corrected=corrected))
-
-    def invoice(self, document: Document) -> ExtractedInvoice:
-        sender = self.fields.get("from", "")
-        dates = {name: self._date(name) for name in ("date", "due")}
-        amounts = {name: self._amount(name) for name in ("subtotal", "tax", "shipping", "total")}
-        return ExtractedInvoice(
-            source_name=document.name,
-            source_sha256=document.sha256,
-            invoice_number=self.fields.get("number"),
-            # "From:" names the vendor on a letterhead, but the sender in an email.
-            vendor_name=self.fields.get("vendor") or (None if "@" in sender else sender or None),
-            vendor_note=self.vendor_note,
-            invoice_date=dates["date"],
-            due_date=dates["due"],
-            due_date_raw=self.fields.get("due"),
-            currency=self.fields.get("currency", "USD"),
-            lines=tuple(self.lines),
-            subtotal=amounts["subtotal"],
-            tax=amounts["tax"],
-            shipping=amounts["shipping"],
-            total=amounts["total"],
-            payment_terms=self.fields.get("terms"),
-            notes=self.fields.get("notes"),
-            corrections=tuple(self.corrections),
+        return tuple(
+            Finding(code=code, severity=severity, message=message, source="agent")
+            for code, severity, message in concerns
         )
 
 
 class OfflineApprover:
     """Follow the rules, but send an invoice to a person when unusual points add up."""
 
-    def draft(self, case: ApprovalCase, objections: tuple[str, ...]) -> ApprovalDraft:
+    def draft(self, case: ApprovalCase, rounds: tuple[CritiqueRound, ...]) -> ApprovalDraft:
         order = list(Severity)
         findings = sorted(
             case.report.findings, key=lambda finding: order.index(finding.severity), reverse=True
@@ -215,9 +226,14 @@ class OfflineApprover:
         details = " ".join(finding.message for finding in findings)
         decision = case.allowed
         if decision is not Decision.APPROVE:
-            reasoning = details or "No problems found, but the amount needs a person's review."
+            reasoning = details or "No problems found, but a person must review this invoice."
+        elif case.needs_checklist and not checklist_passed(_checklist(case)):
+            decision = Decision.ESCALATE
+            reasoning = "The scrutiny checklist for large invoices is not complete."
         elif not findings:
             reasoning = "All checks passed: items are in stock and the total is correct."
+            if case.needs_checklist:
+                reasoning += " The scrutiny checklist for large invoices is complete."
         elif len({finding.code for finding in findings}) == 1:
             reasoning = f"Approved with one minor point: {details}"
         else:
@@ -227,19 +243,31 @@ class OfflineApprover:
             decision=decision,
             reasoning=reasoning,
             cited_findings=tuple(finding.code for finding in findings),
+            checklist=_checklist(case) if case.needs_checklist else (),
         )
 
 
+def _checklist(case: ApprovalCase) -> tuple[ChecklistAnswer, ...]:
+    """Answer from the findings. These answers matter only when there are none."""
+    invoice, clean = case.invoice, not case.report.findings
+    answers = {
+        ChecklistItem.VENDOR: (clean, f"Vendor is {invoice.vendor_name}, with no name change."),
+        ChecklistItem.AMOUNT: (clean, f"Recomputed total is {case.report.computed_total}."),
+        ChecklistItem.ITEMS: (clean, "Every item is known and within stock."),
+        ChecklistItem.TERMS: (
+            clean and invoice.due_date_from_terms is not None,
+            f"Due {invoice.due_date}, terms {invoice.payment_terms}.",
+        ),
+        ChecklistItem.PRESSURE: (clean, "No warning phrases were found."),
+    }
+    return tuple(
+        ChecklistAnswer(item=item, passed=passed, evidence=evidence)
+        for item, (passed, evidence) in answers.items()
+    )
+
+
 class OfflineCritic:
-    """Check that a draft covers every finding and stays within the rules."""
+    """Apply only the objections that need no judgement."""
 
     def review(self, case: ApprovalCase, draft: ApprovalDraft) -> tuple[str, ...]:
-        codes = {finding.code for finding in case.report.findings}
-        cited = set(draft.cited_findings)
-        objections = [f"Finding not addressed: {code}." for code in sorted(codes - cited)]
-        objections += [f"No such finding: {code}." for code in sorted(cited - codes)]
-        if stricter_of(draft.decision, case.allowed) is not draft.decision:
-            objections.append(f"The rules allow at most {case.allowed}.")
-        if not draft.reasoning.strip():
-            objections.append("No reasoning given.")
-        return tuple(objections)
+        return basic_objections(case, draft)

@@ -1,17 +1,19 @@
 """Every sample invoice from the brief, checked against the agreed results."""
 
 import json
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from brief import BRIEF_TABLE, matches_brief
 
-from acme_invoices.adapters.mock_bank import MockBank
-from acme_invoices.adapters.parsers import RoutedExtractor
 from acme_invoices.adapters.readers import FileReader
 from acme_invoices.adapters.sqlite import SqliteInventory, SqliteLedger
-from acme_invoices.agents.offline import OfflineApprover, OfflineCritic, OfflineExtractor
+from acme_invoices.composition import build_services, offline_agents
+from acme_invoices.config import Settings
 from acme_invoices.domain.models import ExtractedInvoice, RunResult
-from acme_invoices.orchestrator import Pipeline, Services
+from acme_invoices.orchestrator import Pipeline
+from acme_invoices.spending import Spending
 
 DATA = Path(__file__).parents[1] / "data"
 INVOICES = DATA / "invoices"
@@ -63,21 +65,19 @@ FINDINGS = {
     "invoice_1016.json": ["UNKNOWN_ITEM"],
 }
 
+AGENT_FINDINGS = {
+    "invoice_1003.txt": ["PRESSURE_TO_PAY"],
+    "invoice_1012.pdf": ["CHANGED_IDENTITY"],
+    "invoice_1012.txt": ["CHANGED_IDENTITY"],
+}
+
 
 def _read(name: str) -> ExtractedInvoice:
-    return RoutedExtractor(OfflineExtractor()).extract(FileReader().read(INVOICES / name))
+    return offline_agents().extractor.extract(FileReader().read(INVOICES / name))
 
 
 def _process(name: str, inventory: SqliteInventory, ledger: SqliteLedger) -> RunResult:
-    services = Services(
-        reader=FileReader(),
-        extractor=RoutedExtractor(OfflineExtractor()),
-        approver=OfflineApprover(),
-        critic=OfflineCritic(),
-        inventory=inventory,
-        ledger=ledger,
-        gateway=MockBank(),
-    )
+    services = build_services(Settings(), inventory, ledger, Spending(Decimal(0)))
     return Pipeline(services).process(INVOICES / name)
 
 
@@ -93,7 +93,20 @@ def test_fields(name: str) -> None:
 def test_findings(name: str, inventory: SqliteInventory, ledger: SqliteLedger) -> None:
     report = _process(name, inventory, ledger).report
     assert report is not None
-    assert [finding.code for finding in report.findings] == FINDINGS.get(name, [])
+    codes = {
+        source: [finding.code for finding in report.findings if finding.source == source]
+        for source in ("rule", "agent")
+    }
+    assert codes == {"rule": FINDINGS.get(name, []), "agent": AGENT_FINDINGS.get(name, [])}
+
+
+@pytest.mark.parametrize("name", BRIEF_TABLE)
+def test_matches_the_table_in_the_brief(
+    name: str, inventory: SqliteInventory, ledger: SqliteLedger
+) -> None:
+    report = _process(name, inventory, ledger).report
+    assert report is not None
+    assert matches_brief(name, [finding.code for finding in report.findings])
 
 
 @pytest.mark.parametrize("name", EXPECTED)

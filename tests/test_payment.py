@@ -48,6 +48,7 @@ def _pay(
         critique_rounds=(),
         decided_by="agent:approver",
         policy_version="1",
+        model="test",
     )
     return pay("run", invoice, report, approval, ledger, bank)[0]
 

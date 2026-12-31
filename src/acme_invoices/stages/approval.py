@@ -8,7 +8,13 @@ from acme_invoices.domain.models import (
     ExtractedInvoice,
     ValidationReport,
 )
-from acme_invoices.domain.policy import Policy, allowed_decision, stricter_of
+from acme_invoices.domain.policy import (
+    Policy,
+    allowed_decision,
+    checklist_passed,
+    over_scrutiny_limit,
+    stricter_of,
+)
 from acme_invoices.ports import Approver, Critic
 
 
@@ -18,14 +24,17 @@ def approve(
     approver: Approver,
     critic: Critic,
     policy: Policy,
+    model: str,
 ) -> ApprovalDecision:
     case = ApprovalCase(
-        invoice=invoice, report=report, allowed=allowed_decision(report, invoice.total, policy)
+        invoice=invoice,
+        report=report,
+        allowed=allowed_decision(report, invoice.total, policy, checklist_done=True),
+        needs_checklist=over_scrutiny_limit(report, invoice.total, policy),
     )
     rounds: list[CritiqueRound] = []
-    objections: tuple[str, ...] = ()
     for _ in range(1 + policy.max_revisions):
-        draft = approver.draft(case, objections)
+        draft = approver.draft(case, tuple(rounds))
         objections = critic.review(case, draft)
         rounds.append(CritiqueRound(draft=draft, objections=objections))
         if not objections:
@@ -35,7 +44,10 @@ def approve(
     if objections:
         proposed = stricter_of(proposed, Decision.ESCALATE)
         reasoning += " The approver and critic did not agree."
-    final = stricter_of(proposed, case.allowed)
+    allowed = allowed_decision(
+        report, invoice.total, policy, checklist_done=checklist_passed(draft.checklist)
+    )
+    final = stricter_of(proposed, allowed)
     if final is not proposed:
         reasoning += f" Approval rules changed {proposed} to {final}."
     return ApprovalDecision(
@@ -43,6 +55,8 @@ def approve(
         reasoning=reasoning.strip(),
         cited_findings=draft.cited_findings,
         critique_rounds=tuple(rounds),
+        checklist=draft.checklist,
         decided_by="agent:approver",
+        model=model,
         policy_version=policy.version,
     )
