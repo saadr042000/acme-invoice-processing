@@ -87,7 +87,7 @@ def stock(context: Context) -> Iterator[Finding]:
 
 def prices(context: Context) -> Iterator[Finding]:
     """Compare prices with the catalogue, which is in USD."""
-    if context.invoice.currency.upper() != "USD":
+    if not context.invoice.is_usd:
         return
     billed = {(item_key(line.item), line.unit_price): line.item for line in context.invoice.lines}
     for (_, price), name in billed.items():
@@ -119,7 +119,7 @@ def arithmetic(context: Context) -> Iterator[Finding]:
 
 
 def currency(context: Context) -> Iterator[Finding]:
-    if context.invoice.currency.upper() != "USD":
+    if not context.invoice.is_usd:
         yield _hold("FOREIGN_CURRENCY", f"The currency is {context.invoice.currency}, not USD.")
 
 
@@ -160,10 +160,13 @@ def scanning_errors(context: Context) -> Iterator[Finding]:
 def prior_invoices(context: Context) -> Iterator[Finding]:
     key = context.invoice.key
     history = context.ledger.history(key) if key else ()
+    same = {prior.state for prior in history if prior.fingerprint == context.invoice.fingerprint}
     if any(prior.state is PriorState.PAYMENT_UNKNOWN for prior in history):
         yield _hold("PAYMENT_UNKNOWN", "An earlier payment was started and its result is unknown.")
-    elif any(prior.fingerprint == context.invoice.fingerprint for prior in history):
-        yield _block("DUPLICATE", "This invoice has already been paid or is under review.")
+    elif PriorState.PAID in same:
+        yield _block("DUPLICATE", "This invoice has already been paid.")
+    elif same:
+        yield _block("DUPLICATE", "This invoice is already waiting for review.")
     elif history:
         yield _hold("REVISION", "A different version of this invoice is already on record.")
     elif context.invoice.revision:

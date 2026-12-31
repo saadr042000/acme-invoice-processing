@@ -17,5 +17,9 @@ class ModelError(InvoiceError):
     """The language model was unavailable or gave no usable answer."""
 
 
-class PaymentRefusedError(InvoiceError):
+class ReviewError(InvoiceError):
+    """A person's request about a waiting invoice cannot be carried out."""
+
+
+class PaymentRefusedError(ReviewError):
     """A payment was requested that the rules do not permit."""

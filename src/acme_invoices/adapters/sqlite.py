@@ -5,22 +5,30 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+
+from pydantic import ValidationError
 
 from acme_invoices.domain.errors import SetupError
 from acme_invoices.domain.models import (
     CatalogueItem,
+    Need,
     Outcome,
     PaymentStatus,
     PriorInvoice,
     PriorState,
     RunResult,
     VendorHistory,
+    WaitingInvoice,
     item_key,
     vendor_key,
 )
+
+# A started payment is treated as interrupted only after this long.
+IN_PROGRESS = timedelta(minutes=5)
+_UNRESOLVED = (PaymentStatus.PENDING, PaymentStatus.UNKNOWN)
 
 # Items and stock come from the brief. Prices are inferred from the sample invoices.
 SEED = (
@@ -103,8 +111,10 @@ class SqliteLedger:
                     source_name TEXT NOT NULL, source_sha256 TEXT,
                     vendor_key TEXT, invoice_number TEXT, fingerprint TEXT,
                     outcome TEXT NOT NULL, reason TEXT NOT NULL,
-                    findings TEXT NOT NULL, decision TEXT)"""
+                    findings TEXT NOT NULL, decision TEXT, case_file TEXT)"""
             )
+            if "case_file" not in {row[1] for row in db.execute("PRAGMA table_info(runs)")}:
+                db.execute("ALTER TABLE runs ADD COLUMN case_file TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS runs_key ON runs (vendor_key, invoice_number)")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS payments (
@@ -113,6 +123,17 @@ class SqliteLedger:
                     status TEXT NOT NULL, updated_at TEXT NOT NULL,
                     PRIMARY KEY (vendor_key, invoice_number))"""
             )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY, at TEXT NOT NULL, run_id TEXT NOT NULL,
+                    event TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL)"""
+            )
+            for action in ("UPDATE", "DELETE"):  # the history can only grow
+                db.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS events_no_{action.lower()} "
+                    f"BEFORE {action} ON events "
+                    "BEGIN SELECT RAISE(ABORT, 'events cannot be changed'); END"
+                )
 
     def history(self, key: tuple[str, str]) -> tuple[PriorInvoice, ...]:
         with _connect(self._path) as db:
@@ -149,13 +170,53 @@ class SqliteLedger:
             in_review=counts.get(Outcome.PENDING_REVIEW, 0),
         )
 
+    def record_run(self, result: RunResult) -> None:
+        invoice = result.invoice
+        key = (invoice.key if invoice else None) or (None, None)
+        findings = result.report.findings if result.report else ()
+        waiting = result.outcome is Outcome.PENDING_REVIEW
+        with _connect(self._path) as db:
+            saved = db.execute(
+                """INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (run_id) DO UPDATE SET
+                     outcome = excluded.outcome, reason = excluded.reason
+                   WHERE runs.outcome = ?""",
+                (
+                    result.run_id,
+                    _now(),
+                    result.source_name,
+                    invoice.source_sha256 if invoice else None,
+                    *key,
+                    invoice.fingerprint if invoice else None,
+                    result.outcome,
+                    result.reason,
+                    json.dumps([finding.model_dump(mode="json") for finding in findings]),
+                    result.decision.model_dump_json() if result.decision else None,
+                    # The original document is not kept, only what was read from it.
+                    result.model_dump_json(exclude={"invoice": {"source_text"}})
+                    if waiting
+                    else None,
+                    Outcome.PENDING_REVIEW,
+                ),
+            )
+            if saved.rowcount:
+                actor = result.decision.decided_by if result.decision else "system"
+                _add_event(db, result.run_id, result.outcome, actor, result.reason)
+
     def begin_payment(
-        self, key: tuple[str, str], run_id: str, amount: Decimal, fingerprint: str
+        self,
+        run_id: str,
+        key: tuple[str, str],
+        amount: Decimal,
+        fingerprint: str,
+        actor: str,
+        reason: str,
     ) -> bool:
         with _connect(self._path) as db:
-            # One statement, so two processes cannot both claim the same invoice.
-            cursor = db.execute(
-                """INSERT INTO payments VALUES (?, ?, ?, ?, ?, ?, ?)
+            # One statement, so two people or processes cannot both claim the same invoice.
+            claimed = db.execute(
+                """INSERT INTO payments SELECT ?, ?, ?, ?, ?, ?, ?
+                   WHERE EXISTS (SELECT 1 FROM runs WHERE run_id = ? AND outcome = ?)
                    ON CONFLICT (vendor_key, invoice_number) DO UPDATE SET
                      run_id = excluded.run_id, amount = excluded.amount,
                      fingerprint = excluded.fingerprint, status = excluded.status,
@@ -168,39 +229,98 @@ class SqliteLedger:
                     fingerprint,
                     PaymentStatus.PENDING,
                     _now(),
+                    run_id,
+                    Outcome.PENDING_REVIEW,
                     PaymentStatus.FAILED,
                 ),
             )
-            return cursor.rowcount == 1
+            if claimed.rowcount:
+                _add_event(db, run_id, "PAYMENT_STARTED", actor, reason)
+            return claimed.rowcount == 1
 
-    def finish_payment(self, key: tuple[str, str], status: PaymentStatus) -> None:
+    def finish_payment(self, run_id: str, status: PaymentStatus, actor: str, reason: str) -> None:
         with _connect(self._path) as db:
-            db.execute(
-                "UPDATE payments SET status = ?, updated_at = ? "
-                "WHERE vendor_key = ? AND invoice_number = ?",
-                (status, _now(), *key),
+            updated = db.execute(
+                "UPDATE payments SET status = ?, updated_at = ? WHERE run_id = ? AND status = ?",
+                (status, _now(), run_id, PaymentStatus.PENDING),
             )
+            if updated.rowcount != 1:
+                raise RuntimeError("The payment is no longer in progress.")
+            _close_payment(db, run_id, status, actor, reason)
 
-    def record_run(self, result: RunResult) -> None:
-        invoice = result.invoice
-        key = (invoice.key if invoice else None) or (None, None)
-        findings = result.report.findings if result.report else ()
+    def waiting(self) -> tuple[WaitingInvoice, ...]:
         with _connect(self._path) as db:
-            db.execute(
-                "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    result.run_id,
-                    _now(),
-                    result.source_name,
-                    invoice.source_sha256 if invoice else None,
-                    *key,
-                    invoice.fingerprint if invoice else None,
-                    result.outcome,
-                    result.reason,
-                    json.dumps([finding.model_dump(mode="json") for finding in findings]),
-                    result.decision.model_dump_json() if result.decision else None,
-                ),
+            rows = db.execute(
+                """SELECT run_id, recorded_at, source_name, reason, case_file,
+                     EXISTS (SELECT 1 FROM payments
+                             WHERE payments.run_id = runs.run_id AND status IN (?, ?))
+                   FROM runs WHERE outcome = ? ORDER BY recorded_at, rowid""",
+                (*_UNRESOLVED, Outcome.PENDING_REVIEW),
+            ).fetchall()
+        return tuple(
+            WaitingInvoice(
+                run_id=run_id,
+                recorded_at=recorded_at,
+                source_name=source_name,
+                reason=reason,
+                need=Need.PAYMENT_CHECK if unresolved else Need.DECISION,
+                case=_read_case(case_file),
             )
+            for run_id, recorded_at, source_name, reason, case_file, unresolved in rows
+        )
+
+    def reject(self, run_id: str, actor: str, reason: str) -> bool:
+        with _connect(self._path) as db:
+            closed = db.execute(
+                """UPDATE runs SET outcome = ?, reason = ? WHERE run_id = ? AND outcome = ?
+                   AND NOT EXISTS (SELECT 1 FROM payments
+                                   WHERE payments.run_id = runs.run_id AND status IN (?, ?))""",
+                (Outcome.REJECTED, reason, run_id, Outcome.PENDING_REVIEW, *_UNRESOLVED),
+            )
+            if closed.rowcount:
+                _add_event(db, run_id, Outcome.REJECTED, actor, reason)
+            return closed.rowcount == 1
+
+    def settle_payment(self, run_id: str, *, paid: bool, actor: str, reason: str) -> bool:
+        status = PaymentStatus.SUCCEEDED if paid else PaymentStatus.FAILED
+        interrupted_before = (datetime.now(UTC) - IN_PROGRESS).isoformat(timespec="seconds")
+        with _connect(self._path) as db:
+            settled = db.execute(
+                """UPDATE payments SET status = ?, updated_at = ?
+                   WHERE run_id = ? AND (status = ? OR (status = ? AND updated_at < ?))""",
+                (status, _now(), run_id, *reversed(_UNRESOLVED), interrupted_before),
+            )
+            if settled.rowcount:
+                _close_payment(db, run_id, status, actor, reason)
+                if not paid:
+                    db.execute("UPDATE runs SET reason = ? WHERE run_id = ?", (reason, run_id))
+            return settled.rowcount == 1
+
+
+def _close_payment(
+    db: sqlite3.Connection, run_id: str, status: PaymentStatus, actor: str, reason: str
+) -> None:
+    """Close the run in the same transaction, so that the two can never disagree."""
+    _add_event(db, run_id, f"PAYMENT_{status}", actor, reason)
+    if status is PaymentStatus.SUCCEEDED:
+        db.execute(
+            "UPDATE runs SET outcome = ?, reason = ? WHERE run_id = ?",
+            (Outcome.PAID, reason, run_id),
+        )
+
+
+def _add_event(db: sqlite3.Connection, run_id: str, event: str, actor: str, reason: str) -> None:
+    db.execute(
+        "INSERT INTO events (at, run_id, event, actor, reason) VALUES (?, ?, ?, ?, ?)",
+        (_now(), run_id, event, actor, reason),
+    )
+
+
+def _read_case(case_file: str | None) -> RunResult | None:
+    try:
+        return RunResult.model_validate_json(case_file) if case_file else None
+    except ValidationError:
+        return None  # saved by a version with a different format
 
 
 def _now() -> str:

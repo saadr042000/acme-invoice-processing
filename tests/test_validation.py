@@ -93,12 +93,22 @@ def test_recognizes_earlier_invoices(
         report = validate(candidate, inventory, ledger, Policy())
         return [finding.code for finding in report.findings]
 
-    ledger.begin_payment(key, "run", Decimal(500), invoice.fingerprint)
+    def record(run_id: str, outcome: Outcome) -> None:
+        ledger.record_run(
+            RunResult(run_id=run_id, source_name="a", outcome=outcome, reason="", invoice=invoice)
+        )
+
+    def begin(run_id: str) -> None:
+        record(run_id, Outcome.PENDING_REVIEW)
+        assert ledger.begin_payment(run_id, key, Decimal(500), invoice.fingerprint, "a", "b")
+
+    begin("1")
     assert codes() == ["PAYMENT_UNKNOWN"]
-    ledger.finish_payment(key, PaymentStatus.FAILED)
+    ledger.finish_payment("1", PaymentStatus.FAILED, "a", "b")
+    record("1", Outcome.FAILED)
     assert codes() == []
-    ledger.begin_payment(key, "run", Decimal(500), invoice.fingerprint)
-    ledger.finish_payment(key, PaymentStatus.SUCCEEDED)
+    begin("2")
+    ledger.finish_payment("2", PaymentStatus.SUCCEEDED, "a", "b")
     assert codes() == ["DUPLICATE"]
     assert codes(revised) == ["REVISION"]
 

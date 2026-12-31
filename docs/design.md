@@ -1,6 +1,6 @@
 # Design: Acme invoice processing
 
-Status: steps 1 to 4 of the build order (section 9) are implemented. The Claude agents have been run on
+Status: steps 1 to 5 of the build order (section 9) are implemented. The Claude agents have been run on
 all 20 samples with `claude-sonnet-5-6`. The rest is planned.
 Brief: [galatiq-case-invoices](https://github.com/galatiq-ai/galatiq-case-invoices)
 
@@ -172,13 +172,33 @@ class ApprovalDecision:
 
 **Input:** an approved decision. **Output:** `PaymentResult`, or a logged rejection. **Agent:** none, on purpose.
 
-1. Recheck in code: the decision is `APPROVE`, there is no `BLOCK`, any `HOLD` was cleared by a named person, and
-   the amount equals the validated total.
-2. Write a `PENDING` payment row. A unique key on vendor and invoice number makes a second payment impossible.
-3. Call `mock_payment(vendor, amount)`, then record `SUCCEEDED` or `FAILED`.
-4. A crash between steps 2 and 3 leaves the status unknown. It goes to a person and is never retried automatically.
+1. Save the run as waiting for a person, with its full case. If the program stops at any later point, the invoice is
+   already in the review queue.
+2. Recheck in code: the decision is `APPROVE`, there is no `BLOCK`, any `HOLD` was cleared by a named person, and the
+   currency is USD.
+3. Write a `PENDING` payment row. A unique key on vendor and invoice number makes a second payment impossible, even if
+   several people approve at once.
+4. Call `mock_payment(vendor, amount)`, then record `SUCCEEDED` or `FAILED`. Success closes the run in the same
+   transaction.
+5. If the bank gives no clear answer, or the program stops between steps 3 and 4, the result is unknown. It goes to a
+   person and is never retried automatically.
 
-A person can clear a `HOLD` or `NOTE`. Nobody can override a `BLOCK`; a corrected invoice is needed.
+### Review: when a person decides
+
+A waiting invoice needs one of two things:
+
+| Need | Why | The person can |
+|---|---|---|
+| A decision | The rules or agents escalated it | Approve, which continues at Payment, or reject |
+| A payment check | A payment was started and its result is unknown | Confirm paid, which closes it, or not paid, which returns it for a decision |
+
+- A name and a reason are required, and saved in the append-only `events` table.
+- A person can clear a `HOLD` or `NOTE`. Nobody can override a `BLOCK`; a corrected invoice is needed.
+- Euro invoices can only be rejected here. Paying them needs currency conversion, which is not included.
+- A revision cannot be paid if the original was. The vendor should bill the difference under a new number.
+- If the bank declines, the invoice stays in the queue.
+- A payment that was started less than 5 minutes ago cannot be confirmed, because it may still be running.
+- Approving uses the saved findings. Stock and prices are not checked again.
 
 ## 4. Expected results
 
@@ -219,6 +239,7 @@ src/acme_invoices/
   composition.py        chooses adapters and agents for a run
   config.py             settings from the environment
   spending.py           the most a run may spend on the model
+  reviews.py            lets a person decide on waiting invoices
 ```
 
 Dependencies point inward: `domain` imports nothing from the project, and `stages` see only `domain` and `ports`.
@@ -234,7 +255,8 @@ Dependencies point inward: `domain` imports nothing from the project, and `stage
 
 | Decision | Why | Cost |
 |---|---|---|
-| **LangGraph** for orchestration | Branches, loops and pause-for-review are built in, and state is saved between steps | A dependency; kept to one file |
+| **LangGraph** for orchestration | Named stages and branches, and room to grow | A dependency; kept to one file |
+| **Waiting invoices are saved in the ledger**, not in LangGraph checkpoints | One record of the truth: a checkpoint could say "waiting" while the ledger says "paid". Reviews need no model or graph | We save and reload the case ourselves |
 | **Claude behind an interface**, using Anthropic's library | The brief prefers Grok but accepts other models without a Grok key, and we have Claude credits. Only one adapter knows the provider | Differs from the brief's snippet |
 | **One model for all roles**, `claude-opus-5-6` | One set of behaviour to test. The model name is a setting | Costs more than a smaller model for simple copying |
 | **A refused request is a failure**, with no switch to another model | The audit trail names one model for each decision | A person must run or review that invoice |
@@ -242,9 +264,6 @@ Dependencies point inward: `domain` imports nothing from the project, and `stage
 | **An offline mode** | The brief says to assume no internet. Tests and demos need no key | It is pattern matching and fixed rules, not a language model, and every run says so |
 | **Two SQLite files** | `inventory.db` follows the brief and is opened read-only; `ledger.db` holds runs, decisions and payments | No joins between them |
 | **`Decimal` for money** | Floating point causes cent errors | None that matter |
-
-LangGraph restarts a paused node from its beginning on resume. The review pause therefore gets a node of its own,
-and the payment key guards against repeats.
 
 `LLM_PROVIDER` is `claude` or `offline`. If unset, Claude is used when `ANTHROPIC_API_KEY` exists. If Claude fails mid-run, the
 invoice is `FAILED`, nothing is paid, and it can be run again. This is a technical failure and not a decision, and
@@ -257,7 +276,8 @@ marking it for review would make the next run look like a duplicate. The system 
   is missing, `main.py` stops and says which command to run.
 - `inventory(item, stock)` as in the brief, plus `unit_price`: WidgetA $250, WidgetB $500, GadgetX $750. These prices
   are inferred from the samples. FakeItem has none.
-- `runs`, `decisions`, `payments` and an append-only `events` table for the audit trail.
+- `runs` (with findings, the agent's decision and the waiting case), `payments`, and an append-only `events` table for
+  the audit trail. The text of the original document is not kept.
 
 ### Scale
 
@@ -270,7 +290,7 @@ from a queue. We will not build that now.
 | Threat | Control |
 |---|---|
 | Instructions hidden in an invoice | Invoice text is passed as marked data; tools are read-only; no agent can pay; code enforces the limit |
-| Paying twice | Unique payment key, duplicate rule, no automatic retry |
+| Paying twice | Unique payment key, duplicate rule, no automatic retry, and a person checks any unknown result |
 | Malicious files | Type, size and page limits; `defusedxml`; no macros or embedded links followed |
 | SQL injection | Parameterized queries only |
 | Leaked secrets or data | Keys only in environment variables, never logged, and sent only to a fixed address; logs carry IDs and codes, not document text |
@@ -285,6 +305,7 @@ sent to Anthropic, which keeps it for 30 days with the default model. Both need 
 python scripts/init_db.py                                      # once, before the first run
 python main.py --invoice_path=data/invoices/invoice_1001.txt   # one file, as in the brief
 python main.py --invoice_path=data/invoices                    # a folder
+python main.py --reviews                                       # invoices waiting for a person
 ```
 
 The terminal shows each stage, the findings, the decision and its reason. JSON logs go to a file, with a run ID on

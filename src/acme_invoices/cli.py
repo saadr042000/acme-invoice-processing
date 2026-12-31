@@ -3,35 +3,52 @@
 import argparse
 import json
 import logging
+import shlex
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
+from acme_invoices.adapters.mock_bank import MockBank
 from acme_invoices.adapters.sqlite import SqliteInventory, SqliteLedger
 from acme_invoices.composition import build_services
 from acme_invoices.config import Settings, load_settings
-from acme_invoices.domain.errors import SetupError
-from acme_invoices.domain.models import Decision, Outcome, RunResult
+from acme_invoices.domain.errors import ReviewError, SetupError
+from acme_invoices.domain.models import Decision, Need, Outcome, RunResult
 from acme_invoices.orchestrator import Pipeline
+from acme_invoices.reviews import ReviewDesk
 from acme_invoices.spending import Spending
+
+LEDGER = Path("ledger.db")
+SHORT_ID = 8  # characters of a run ID, enough to tell waiting invoices apart
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Return 0 for any business outcome, 1 for a failure and 2 for a setup problem."""
     parser = argparse.ArgumentParser(
-        description="Process an invoice, or every invoice in a folder."
+        description="Process invoices, or decide on the ones that wait for a person."
     )
-    parser.add_argument("--invoice_path", type=Path, required=True, help="a file or a folder")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--invoice_path", type=Path, help="process a file or a folder")
+    action.add_argument("--reviews", action="store_true", help="list the waiting invoices")
+    action.add_argument("--approve", metavar="ID", help="approve and pay a waiting invoice")
+    action.add_argument("--reject", metavar="ID", help="reject a waiting invoice")
+    action.add_argument("--confirm_paid", metavar="ID", help="the bank says it was paid")
+    action.add_argument("--confirm_not_paid", metavar="ID", help="the bank says it was not paid")
+    parser.add_argument("--reviewer", default="", help="your name, recorded with your decision")
+    parser.add_argument("--reason", default="", help="why, recorded with your decision")
     parser.add_argument(
         "--details", action="store_true", help="show every stage when processing a folder"
     )
     parser.add_argument("--inventory_db", type=Path, default=Path("inventory.db"))
-    parser.add_argument("--ledger_db", type=Path, default=Path("ledger.db"))
+    parser.add_argument("--ledger_db", type=Path, default=LEDGER)
     parser.add_argument("--log_file", type=Path, default=Path("logs/pipeline.jsonl"))
     args = parser.parse_args(argv)
+    return _review(args) if args.invoice_path is None else _process(args)
 
+
+def _process(args: argparse.Namespace) -> int:
     try:
         settings = load_settings()
         paths = _invoice_files(args.invoice_path)
@@ -52,13 +69,82 @@ def main(argv: Sequence[str] | None = None) -> int:
             if len(paths) == 1 or args.details:
                 _show(results[-1])
     finally:
-        logging.getLogger("acme_invoices").removeHandler(handler)
-        handler.close()
+        _stop_logging(handler)
     if len(results) > 1:
         _show_summary(results)
     if settings.provider == "claude":
         print(f"Estimated model cost: ${spending.spent:.4f} (limit ${spending.limit})")
+    if waiting := sum(result.outcome is Outcome.PENDING_REVIEW for result in results):
+        print(f"\nWaiting for a person: {waiting}. To see them:\n{_command(args, '--reviews')}")
     return 1 if any(result.outcome is Outcome.FAILED for result in results) else 0
+
+
+def _review(args: argparse.Namespace) -> int:
+    """Return 0 if the request was carried out, and 1 if not."""
+    desk = ReviewDesk(SqliteLedger(args.ledger_db), MockBank())
+    if args.reviews:
+        _show_waiting(desk, args)
+        return 0
+    handler = _configure_logging(args.log_file)
+    who = (args.reviewer, args.reason)
+    try:
+        if args.approve is not None:
+            outcome, message = desk.approve(args.approve, *who)
+            print(f"Result: {outcome}\nReason: {message}")
+            if outcome is not Outcome.PAID:
+                print("Nothing is closed: the invoice is still waiting. To see it:")
+                print(_command(args, "--reviews"))
+                return 1
+        elif args.reject is not None:
+            desk.reject(args.reject, *who)
+            print("Result: REJECTED")
+        elif args.confirm_paid is not None:
+            desk.confirm_payment(args.confirm_paid, *who, paid=True)
+            print("Result: PAID")
+        else:
+            desk.confirm_payment(args.confirm_not_paid, *who, paid=False)
+            print("Not paid. The invoice is waiting again: approve or reject it.")
+    except ReviewError as error:
+        print(f"Not done: {error}", file=sys.stderr)
+        return 1
+    finally:
+        _stop_logging(handler)
+    return 0
+
+
+def _command(args: argparse.Namespace, action: str) -> str:
+    """A command to copy, using the same ledger as this run."""
+    ledger = "" if args.ledger_db == LEDGER else f" --ledger_db={shlex.quote(str(args.ledger_db))}"
+    return f"python main.py {action}{ledger}"
+
+
+def _show_waiting(desk: ReviewDesk, args: argparse.Namespace) -> None:
+    invoices = desk.waiting()
+    if not invoices:
+        print("No invoices are waiting for a person.")
+        return
+    for waiting in invoices:
+        print(
+            f"\n{waiting.run_id[:SHORT_ID]}  {waiting.source_name}  {waiting.recorded_at:%d %b %Y}"
+        )
+        if waiting.case and (invoice := waiting.case.invoice):
+            print(
+                f"  Invoice   {invoice.invoice_number}, {invoice.vendor_name}, "
+                f"{invoice.total} {invoice.currency}"
+            )
+        for finding in waiting.case.report.findings if waiting.case and waiting.case.report else ():
+            print(f"  {finding.severity:<8}  {finding.code}: {finding.message}")
+        print(f"  Reason    {waiting.reason}")
+        if waiting.need is Need.PAYMENT_CHECK:
+            print("  To do     Check with the bank, then use --confirm_paid or --confirm_not_paid")
+        elif obstacle := desk.obstacle(waiting):
+            print(f"  To do     Use --reject. It cannot be approved: {obstacle}")
+        else:
+            print("  To do     Use --approve or --reject")
+    print(f"\nWaiting: {len(invoices)}")
+    if first := next((w for w in invoices if w.need is Need.DECISION), None):
+        example = f'--reject {first.run_id[:SHORT_ID]} --reviewer "Your name" --reason "Why"'
+        print(f"To decide, for example:\n{_command(args, example)}")
 
 
 def _mode(settings: Settings) -> str:
@@ -148,3 +234,8 @@ def _configure_logging(path: Path) -> logging.Handler:
     logger.propagate = False
     logger.addHandler(handler)
     return handler
+
+
+def _stop_logging(handler: logging.Handler) -> None:
+    logging.getLogger("acme_invoices").removeHandler(handler)
+    handler.close()
