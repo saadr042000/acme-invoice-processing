@@ -8,10 +8,15 @@ version = "0.1.0"
 description = "Multi-agent invoice processing prototype for Acme Corp"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["langgraph>=1.0,<2", "pydantic>=2.9,<3"]
+dependencies = [
+    "defusedxml>=0.7,<1",
+    "langgraph>=1.0,<2",
+    "pdfplumber>=0.11,<1",
+    "pydantic>=2.9,<3",
+]
 
 [project.optional-dependencies]
-dev = ["mypy>=1.11", "pytest>=8", "ruff>=0.6"]
+dev = ["mypy>=1.11", "pytest>=8", "ruff>=0.6", "types-defusedxml"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/acme_invoices"]

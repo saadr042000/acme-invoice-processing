@@ -15,7 +15,23 @@ def _printable(text: str) -> str:
     return "".join(char for char in text if char.isprintable()).strip()
 
 
+def _bounded(number: Decimal) -> Decimal:
+    """Reject values no invoice contains, such as 1e999999, which are costly to handle."""
+    exponent = number.as_tuple().exponent
+    if not isinstance(exponent, int) or abs(number) >= 10**12 or not -6 <= exponent <= 12:
+        raise ValueError("number out of range")
+    return number
+
+
+def _invoice_number(text: str) -> str:
+    """Write "1002", "INV 1002" and "inv-1002" the same way."""
+    match = re.fullmatch(r"(?:INV)?[\s#-]*(\d+)", text, re.IGNORECASE)
+    return f"INV-{match[1]}" if match else text.upper()
+
+
 CleanText = Annotated[str, AfterValidator(_printable)]
+Number = Annotated[Decimal, AfterValidator(_bounded)]
+InvoiceNumber = Annotated[CleanText, AfterValidator(_invoice_number)]
 
 
 class Record(BaseModel):
@@ -43,15 +59,25 @@ class Outcome(StrEnum):
 
 class Document(Record):
     name: str
+    format: str  # file extension, such as ".pdf"
     sha256: str
     text: str
 
 
 class LineItem(Record):
     item: CleanText
-    quantity: Decimal
-    unit_price: Decimal
-    amount: Decimal | None = None
+    quantity: Number
+    unit_price: Number
+    amount: Number | None = None
+    note: CleanText | None = None
+
+
+class Correction(Record):
+    """A scanning error repaired while reading, such as the letter O for a zero."""
+
+    field: str
+    original: CleanText
+    corrected: CleanText
 
 
 def item_key(name: str) -> str:
@@ -62,25 +88,28 @@ def item_key(name: str) -> str:
 class ExtractedInvoice(Record):
     source_name: str
     source_sha256: str
-    invoice_number: CleanText | None = None
+    invoice_number: InvoiceNumber | None = None
+    revision: CleanText | None = None
     vendor_name: CleanText | None = None
+    vendor_note: CleanText | None = None  # such as "(formerly ...)"
     invoice_date: date | None = None
     due_date: date | None = None
     due_date_raw: CleanText | None = None
     currency: CleanText = "USD"
     lines: tuple[LineItem, ...] = ()
-    subtotal: Decimal | None = None
-    tax: Decimal | None = None
-    shipping: Decimal | None = None
-    total: Decimal | None = None
+    subtotal: Number | None = None
+    tax: Number | None = None
+    shipping: Number | None = None
+    total: Number | None = None
     payment_terms: CleanText | None = None
     notes: CleanText | None = None
+    corrections: tuple[Correction, ...] = ()
 
     @property
     def key(self) -> tuple[str, str] | None:
         """Vendor and invoice number in comparable form, or None if either is missing."""
         vendor = re.sub(r"[\W_]", "", self.vendor_name or "").casefold()
-        number = (self.invoice_number or "").upper()
+        number = self.invoice_number or ""
         return (vendor, number) if vendor and number else None
 
     @property
