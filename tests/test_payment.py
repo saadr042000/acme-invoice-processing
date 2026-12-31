@@ -1,5 +1,6 @@
 import sqlite3
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 from conftest import MakeInvoice
@@ -14,6 +15,7 @@ from acme_invoices.domain.models import (
     Outcome,
     PaymentStatus,
     PriorState,
+    RunResult,
     Severity,
     ValidationReport,
 )
@@ -50,7 +52,17 @@ def _pay(
         policy_version="1",
         model="test",
     )
-    return pay("run", invoice, report, approval, ledger, bank)[0]
+    run_id = uuid4().hex
+    ledger.record_run(
+        RunResult(
+            run_id=run_id,
+            source_name="test.txt",
+            outcome=Outcome.PENDING_REVIEW,
+            reason="Paying",
+            invoice=invoice,
+        )
+    )
+    return pay(run_id, invoice, report, approval, ledger, bank)[0]
 
 
 def _states(invoice: ExtractedInvoice, ledger: SqliteLedger) -> list[PriorState]:
@@ -80,19 +92,19 @@ def test_an_unknown_result_is_never_retried(
     assert _pay(invoice, ledger, Bank(TimeoutError())) is Outcome.PENDING_REVIEW
     assert _pay(invoice, ledger, bank) is Outcome.PENDING_REVIEW
     assert bank.calls == []
-    assert _states(invoice, ledger) == [PriorState.PAYMENT_UNKNOWN]
+    assert PriorState.PAYMENT_UNKNOWN in _states(invoice, ledger)
 
 
 def test_a_ledger_failure_after_paying_is_not_reported_as_failed(
     make_invoice: MakeInvoice, ledger: SqliteLedger, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken(key: tuple[str, str], status: PaymentStatus) -> None:
+    def broken(run_id: str, status: PaymentStatus, actor: str, reason: str) -> None:
         raise sqlite3.OperationalError
 
     monkeypatch.setattr(ledger, "finish_payment", broken)
     invoice = make_invoice()
     assert _pay(invoice, ledger, Bank()) is Outcome.PENDING_REVIEW
-    assert _states(invoice, ledger) == [PriorState.PAYMENT_UNKNOWN]
+    assert PriorState.PAYMENT_UNKNOWN in _states(invoice, ledger)
 
 
 def test_refuses_anything_not_cleanly_approved(

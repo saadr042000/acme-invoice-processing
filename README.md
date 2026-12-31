@@ -3,7 +3,7 @@
 A multi-agent prototype that reads an invoice, validates it against inventory, decides whether to approve it, and
 makes a mock payment. Built for the [Galatiq case](https://github.com/galatiq-ai/galatiq-case-invoices).
 
-**Status:** step 4 of 6. All four stages run end to end, and all 20 sample files (PDF, TXT, JSON, CSV and XML) can be
+**Status:** step 5 of 6. All four stages run end to end, and all 20 sample files (PDF, TXT, JSON, CSV and XML) can be
 read. In offline mode, every sample produces its [expected result](data/expected_outcomes.json). With
 Claude (`claude-sonnet-5-6`), all 20 reached an accepted result on 30 December 2026. A model's answers can vary between
 runs.
@@ -31,6 +31,20 @@ python main.py --invoice_path=data/invoices                    # a folder, with 
 
 Running the same invoice again is rejected as a duplicate. To start over, delete `ledger.db`. JSON logs are written to
 `logs/pipeline.jsonl`. The exit code is 0 for any business result, 1 for a failure and 2 for a setup problem.
+
+### Invoices that wait for a person
+
+```bash
+python main.py --reviews                                                      # list them, with the reasons
+python main.py --approve 9bc15ebb --reviewer "Dana" --reason "Confirmed"      # pay it
+python main.py --reject 9bc15ebb --reviewer "Dana" --reason "Not our order"   # close it
+```
+
+Your name and reason are recorded. Nobody can approve an invoice that breaks a blocking rule, is not in USD, or has a
+number that was already paid.
+
+If the program stops during a payment, the invoice appears in the same list as a payment to check with the bank. Record
+the answer with `--confirm_paid` or `--confirm_not_paid`. The system never pays again by itself.
 
 ## Modes
 

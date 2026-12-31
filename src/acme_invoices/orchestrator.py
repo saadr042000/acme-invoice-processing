@@ -114,15 +114,7 @@ class Pipeline:
             )
             state["outcome"] = Outcome.FAILED
             state["reason"] = "Internal error. See the log."
-        result = RunResult(
-            run_id=current,
-            source_name=path.name,
-            outcome=state["outcome"],
-            reason=state["reason"],
-            invoice=state.get("invoice"),
-            report=state.get("report"),
-            decision=state.get("decision"),
-        )
+        result = _result(state, state["outcome"], state["reason"])
         self._services.ledger.record_run(result)
         log_event(logger, "finished", outcome=result.outcome)
         return result
@@ -173,6 +165,9 @@ class Pipeline:
         }
 
     def _pay(self, state: State) -> State:
+        # Saved as waiting first. If the program stops during payment, a person will see it.
+        interrupted = "Payment was interrupted. Its result was not recorded."
+        self._services.ledger.record_run(_result(state, Outcome.PENDING_REVIEW, interrupted))
         outcome, reason = pay(
             state["run_id"],
             state["invoice"],
@@ -183,6 +178,18 @@ class Pipeline:
         )
         log_event(logger, "payment", outcome=outcome)
         return {"outcome": outcome, "reason": reason}
+
+
+def _result(state: State, outcome: Outcome, reason: str) -> RunResult:
+    return RunResult(
+        run_id=state["run_id"],
+        source_name=state["path"].name,
+        outcome=outcome,
+        reason=reason,
+        invoice=state.get("invoice"),
+        report=state.get("report"),
+        decision=state.get("decision"),
+    )
 
 
 def _unless_finished(next_node: str) -> Callable[[State], str]:

@@ -2,7 +2,7 @@
 
 import hashlib
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Literal
@@ -123,6 +123,10 @@ class ExtractedInvoice(Record):
         return (vendor, number) if vendor and number else None
 
     @property
+    def is_usd(self) -> bool:
+        return self.currency.upper() == "USD"
+
+    @property
     def computed_total(self) -> Decimal | None:
         """What the total should be, or None if there are no lines to add up."""
         if not self.lines:
@@ -216,9 +220,14 @@ class ApprovalDecision(Record):
     model: str  # which language model took part, or "offline"
     policy_version: str
 
+    @property
+    def by_person(self) -> bool:
+        return self.decided_by.startswith("human:")
+
 
 class PaymentStatus(StrEnum):
-    PENDING = "PENDING"  # started, result unknown
+    PENDING = "PENDING"  # in progress, or interrupted by a crash
+    UNKNOWN = "UNKNOWN"  # the bank gave no clear answer
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
 
@@ -248,3 +257,19 @@ class RunResult(Record):
     invoice: ExtractedInvoice | None = None
     report: ValidationReport | None = None
     decision: ApprovalDecision | None = None
+
+
+class Need(StrEnum):
+    """What a waiting invoice needs from a person."""
+
+    DECISION = "DECISION"
+    PAYMENT_CHECK = "PAYMENT_CHECK"  # a payment was started, and its result is not known
+
+
+class WaitingInvoice(Record):
+    run_id: str
+    recorded_at: datetime
+    source_name: str
+    reason: str
+    need: Need
+    case: RunResult | None  # None if it was saved by an older version

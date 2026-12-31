@@ -21,6 +21,7 @@ from acme_invoices.domain.models import (
     RunResult,
     ValidationReport,
     VendorHistory,
+    WaitingInvoice,
 )
 
 Reply = TypeVar("Reply", bound=BaseModel)
@@ -69,15 +70,38 @@ class Ledger(Protocol):
 
     def vendor_history(self, vendor: str) -> VendorHistory: ...
 
-    def begin_payment(
-        self, key: tuple[str, str], run_id: str, amount: Decimal, fingerprint: str
-    ) -> bool:
-        """Claim the payment. Return False if it was already made or started."""
+    def record_run(self, result: RunResult) -> None:
+        """Save a run. A run that is waiting for review can be saved again with its outcome."""
         ...
 
-    def finish_payment(self, key: tuple[str, str], status: PaymentStatus) -> None: ...
+    def begin_payment(
+        self,
+        run_id: str,
+        key: tuple[str, str],
+        amount: Decimal,
+        fingerprint: str,
+        actor: str,
+        reason: str,
+    ) -> bool:
+        """Claim the payment for a recorded, waiting run.
 
-    def record_run(self, result: RunResult) -> None: ...
+        Return False if the invoice's payment was already made or started, or if the run is closed.
+        """
+        ...
+
+    def finish_payment(self, run_id: str, status: PaymentStatus, actor: str, reason: str) -> None:
+        """Save the bank's answer. Success also closes the run as paid."""
+        ...
+
+    def waiting(self) -> tuple[WaitingInvoice, ...]: ...
+
+    def reject(self, run_id: str, actor: str, reason: str) -> bool:
+        """Close a waiting run. Return False if it is closed or has an unresolved payment."""
+        ...
+
+    def settle_payment(self, run_id: str, *, paid: bool, actor: str, reason: str) -> bool:
+        """Save what a person found at the bank. Return False if it may still be in progress."""
+        ...
 
 
 class PaymentGateway(Protocol):
