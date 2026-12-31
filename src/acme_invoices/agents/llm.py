@@ -51,8 +51,9 @@ If "problems" is present, your previous answer failed those checks. Read the doc
 your answer was a faithful copy, repeat it: the invoice itself may be wrong.{_UNTRUSTED}"""
 
 INVESTIGATOR = f"""You investigate invoices for Acme Corp before the VP reviews them.
-Fixed rules have already checked stock, prices, arithmetic, dates and duplicates; their findings
-are included. Do not repeat them or check those things again. Report only these:
+Fixed rules have already checked the vendor list, stock, prices, currency, arithmetic, dates and
+duplicates; their findings are included. Do not repeat them or check those things again. Report
+only these:
 - PRESSURE_TO_PAY: urgency, threats or attempts to skip normal checks
 - PAYMENT_REDIRECTION: new bank details or an unusual way to pay
 - CHANGED_IDENTITY: a renamed vendor, or a sender that does not match the vendor
@@ -253,6 +254,7 @@ def _case_facts(case: ApprovalCase) -> dict[str, object]:
     return {
         "invoice": _facts(case.invoice),
         "computed_total": str(case.report.computed_total),
+        "exchange_rate": case.report.rate and case.report.rate.model_dump(mode="json"),
         "findings": [finding.model_dump(mode="json") for finding in case.report.findings],
         "allowed": case.allowed,
         "needs_checklist": case.needs_checklist,

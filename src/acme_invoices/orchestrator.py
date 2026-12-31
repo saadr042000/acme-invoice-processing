@@ -27,10 +27,10 @@ from acme_invoices.ports import (
     Critic,
     DocumentReader,
     Extractor,
-    Inventory,
     Investigator,
     Ledger,
     PaymentGateway,
+    ReferenceData,
 )
 from acme_invoices.stages.approval import approve
 from acme_invoices.stages.ingestion import ingest
@@ -53,7 +53,7 @@ class Agents:
 class Services:
     reader: DocumentReader
     agents: Agents
-    inventory: Inventory
+    inventory: ReferenceData
     ledger: Ledger
     gateway: PaymentGateway
     policy: Policy = field(default_factory=Policy)

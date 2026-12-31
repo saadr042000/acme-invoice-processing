@@ -8,8 +8,10 @@ import logging
 
 from acme_invoices.domain.errors import ReviewError
 from acme_invoices.domain.models import (
+    USD,
     ApprovalDecision,
     Decision,
+    ExchangeRate,
     ExtractedInvoice,
     Need,
     Outcome,
@@ -17,8 +19,9 @@ from acme_invoices.domain.models import (
     ValidationReport,
     WaitingInvoice,
 )
+from acme_invoices.domain.settlement import Quote, quote
 from acme_invoices.observability import log_event, run_id
-from acme_invoices.ports import Ledger, PaymentGateway
+from acme_invoices.ports import ExchangeRates, Ledger, PaymentGateway
 from acme_invoices.stages.payment import pay
 
 logger = logging.getLogger(__name__)
@@ -28,32 +31,43 @@ MAX_TEXT = 1000
 
 
 class ReviewDesk:
-    def __init__(self, ledger: Ledger, gateway: PaymentGateway) -> None:
+    def __init__(self, ledger: Ledger, gateway: PaymentGateway, rates: ExchangeRates) -> None:
         self._ledger = ledger
+        self._rates = rates
         self._gateway = gateway
 
     def waiting(self) -> tuple[WaitingInvoice, ...]:
         return self._ledger.waiting()
 
     def obstacle(self, waiting: WaitingInvoice) -> str | None:
-        """Why approving would be refused, for display. Payment makes its own checks."""
+        """Why approving is not possible now, for display. Payment makes its own checks.
+
+        Findings never stand in the way. Only missing facts do.
+        """
         if waiting.case is None or waiting.case.invoice is None:
-            return "it was saved by an older version"
-        invoice = waiting.case.invoice
-        if not invoice.is_usd:
-            return f"only USD can be paid, not {invoice.currency}"
-        states = {prior.state for prior in self._ledger.history(invoice.key)} if invoice.key else ()
-        if PriorState.PAID in states:
-            return "this invoice number was already paid"
-        if PriorState.PAYMENT_UNKNOWN in states:
-            return "another payment for this invoice number is unresolved"
+            return "an older version saved it without its details, so process its file again"
+        key = waiting.case.invoice.key
+        history = self._ledger.history(key) if key else ()
+        if any(prior.state is PriorState.PAYMENT_UNKNOWN for prior in history):
+            return "another payment for this invoice number must be checked with the bank first"
+        if self.quote(waiting) is None:
+            return f"there is no exchange rate for {waiting.case.invoice.currency}"
         return None
+
+    def quote(self, waiting: WaitingInvoice) -> Quote | None:
+        """What approving would pay now, or None if that cannot be worked out."""
+        if waiting.case is None or waiting.case.invoice is None:
+            return None
+        invoice, report = waiting.case.invoice, waiting.case.report
+        history = self._ledger.history(invoice.key) if invoice.key else ()
+        return quote(invoice, self._rate(invoice, report), history)
 
     def approve(self, review_id: str, reviewer: str, reason: str) -> tuple[Outcome, str]:
         """Pay the invoice in the reviewer's name. If that fails, it stays in the queue."""
         actor, reason = _person(reviewer), _text(reason, "reason")
         waiting = self._find(review_id, Need.DECISION)
         invoice, report, agent_decision = _case(waiting)
+        report = report.model_copy(update={"rate": self._rate(invoice, report)})
         decision = agent_decision.model_copy(
             update={"decision": Decision.APPROVE, "reasoning": reason, "decided_by": actor}
         )
@@ -84,6 +98,14 @@ class ReviewDesk:
         if not self._ledger.settle_payment(waiting.run_id, paid=paid, actor=actor, reason=reason):
             raise ReviewError("This payment may still be in progress. Try again in 5 minutes.")
         self._log(waiting, "PAID" if paid else "NOT_PAID")
+
+    def _rate(
+        self, invoice: ExtractedInvoice, report: ValidationReport | None
+    ) -> ExchangeRate | None:
+        """Use the rate that validation showed. An older version did not save one."""
+        if invoice.is_usd:
+            return USD
+        return (report and report.rate) or self._rates.rate(invoice.currency.upper())
 
     def _find(self, review_id: str, need: Need) -> WaitingInvoice:
         if len(review_id) < MIN_ID_LENGTH:

@@ -164,11 +164,11 @@ def test_counts_the_cost_of_every_reply_even_unusable_ones() -> None:
     spending = Spending(Decimal(5))
     with pytest.raises(ModelError):
         _ask(Server(_reply(_text("nonsense"))), spending=spending)
-    assert spending.spent == 2 * (1000 * Decimal(4) + 100 * Decimal(20)) / 1_000_000
+    assert spending.spent == 2 * (1000 * Decimal(2) + 100 * Decimal(10)) / 1_000_000
 
 
 def test_stops_before_a_request_that_could_pass_the_limit() -> None:
-    output = MAX_OUTPUT_TOKENS * Decimal(20) / 1_000_000
+    output = MAX_OUTPUT_TOKENS * Decimal(10) / 1_000_000
     server = Server(GOOD)
     with pytest.raises(ModelError, match="spending limit"):
         _ask(server, spending=Spending(output))

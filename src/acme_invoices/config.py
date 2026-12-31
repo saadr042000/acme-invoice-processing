@@ -16,7 +16,7 @@ PRICES = {
     "claude-opus-5-6": Price(Decimal(4), Decimal(20)),
     "claude-sonnet-5-6": Price(Decimal(2), Decimal(10)),
 }
-DEFAULT_MODEL = "claude-opus-5-6"
+DEFAULT_MODEL = "claude-sonnet-5-6"
 DEFAULT_MAX_SPEND = Decimal("1.00")
 
 

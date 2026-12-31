@@ -68,7 +68,7 @@ def main() -> None:
 
     st.title("Invoice processing")
     settings, reviewer = _sidebar(settings, args.ledger_db)
-    desk = ReviewDesk(ledger, MockBank())
+    desk = ReviewDesk(ledger, MockBank(), inventory)
     waiting = desk.waiting()
     page = st.segmented_control(
         "Page",
@@ -231,7 +231,9 @@ def _review_card(desk: ReviewDesk, waiting: WaitingInvoice, reviewer: str) -> No
     if checking:
         st.warning("A payment was started and its result is unknown. Check with the bank first.")
     elif obstacle:
-        st.warning(_plain(f"This can only be rejected: {obstacle}."))
+        st.warning(_plain(f"This cannot be approved yet: {obstacle}."))
+    elif quote := desk.quote(waiting):
+        st.info(_plain(f"Approving pays {quote.due_usd:,.2f} USD. {quote.explanation}"))
     if waiting.case:
         with st.expander("Invoice, findings and the agents' reasoning"):
             _show_case(waiting.case, Outcome.PENDING_REVIEW)
@@ -294,12 +296,16 @@ def _results_page(ledger: SqliteLedger) -> None:
     time = "-" if seconds is None else f"{seconds:.1f} s" if seconds >= 0.1 else "< 0.1 s"
     with st.container(horizontal=True):  # tiles wrap on a narrow screen
         for label, value, explanation in (
-            ("Paid", f"${summary.paid:,.2f}", "All payments made, in USD."),
+            (
+                "Paid",
+                f"${summary.paid:,.2f}",
+                "All money sent, in USD. For a revised invoice, only the difference.",
+            ),
             (
                 "Rejected",
                 f"${summary.rejected:,.2f}",
-                "The totals of rejected USD invoices, each counted once. Duplicates and invoices "
-                "that were paid later are left out. This is not a claim of money saved.",
+                "The totals of rejected invoices in USD, each counted once. Duplicates and "
+                "invoices that were paid later are left out. This is not a claim of money saved.",
             ),
             ("Duplicates stopped", summary.duplicates, "Files sent again after payment or review."),
             (
@@ -317,7 +323,7 @@ def _results_page(ledger: SqliteLedger) -> None:
     if summary.without_details:
         st.caption(
             f"{summary.without_details} runs were saved by an older version, "
-            "so their amounts are not included."
+            "so their rejected amounts are not included."
         )
 
     outcomes = st.pills(
@@ -336,13 +342,17 @@ def _results_page(ledger: SqliteLedger) -> None:
                 "Vendor": run.case.invoice.vendor_name if run.case and run.case.invoice else None,
                 "Total": _number(run.case.invoice.total if run.case and run.case.invoice else None),
                 "Currency": run.case.invoice.currency if run.case and run.case.invoice else None,
+                "Paid (USD)": _number(run.paid_usd if run.outcome is Outcome.PAID else None),
                 "Reason": run.reason,
                 "Processed": run.recorded_at.astimezone().strftime("%d %b %Y %H:%M"),
             }
             for run in shown
         ],
         hide_index=True,
-        column_config={"Total": st.column_config.NumberColumn(format="accounting")},
+        column_config={
+            name: st.column_config.NumberColumn(format="accounting")
+            for name in ("Total", "Paid (USD)")
+        },
         on_select="rerun",
         selection_mode="single-row",
         key=f"runs-{'-'.join(sorted(outcomes))}",  # a filter change clears the selection

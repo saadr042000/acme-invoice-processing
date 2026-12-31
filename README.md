@@ -5,8 +5,8 @@ makes a mock payment. Built for the [Galatiq case](https://github.com/galatiq-ai
 
 **Status:** all six build steps are done. The four stages run end to end, and all 20 sample files (PDF, TXT, JSON, CSV and XML) can be
 read. In offline mode, every sample produces its [expected result](data/expected_outcomes.json). With
-Claude (`claude-sonnet-5-6`), all 20 reached an accepted result on 30 December 2026. A model's answers can vary between
-runs.
+Claude (`claude-sonnet-5-6`, the default model), all 20 reached an accepted result on 31 December 2026. A model's
+answers can vary between runs.
 See the [design](docs/design.md) for the full plan.
 
 ## Setup
@@ -19,6 +19,9 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 python scripts/init_db.py
 ```
+
+The last command creates `inventory.db`: the brief's inventory table, plus vendors, agreed prices and exchange rates. Run
+it again after an update. It adds what is missing and keeps your changes.
 
 ## Web page
 
@@ -57,8 +60,16 @@ python main.py --approve 9bc15ebb --reviewer "Dana" --reason "Confirmed"      # 
 python main.py --reject 9bc15ebb --reviewer "Dana" --reason "Not our order"   # close it
 ```
 
-Your name and reason are recorded. Nobody can approve an invoice that breaks a blocking rule, is not in USD, or has a
-number that was already paid.
+Your name and reason are recorded. Every waiting invoice can be approved or rejected, and the list shows what approving
+would pay:
+
+- **A revised invoice** pays only the difference if another version was already paid.
+- **Euros and pounds** are paid in USD, at the rate stored in `inventory.db`. The rates there are examples. Set real ones
+  before real use. Other currencies are rejected.
+
+An invoice that breaks a blocking rule, such as an unknown item, is rejected at once and never waits. Two cases must be
+sorted out before approving: an unresolved payment for the same invoice number, and an invoice saved by an early version
+of this program without its details.
 
 If the program stops during a payment, the invoice appears in the same list as a payment to check with the bank. Record
 the answer with `--confirm_paid` or `--confirm_not_paid`. The system never pays again by itself.

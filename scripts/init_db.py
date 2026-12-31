@@ -1,4 +1,4 @@
-"""Create the mock inventory database. Safe to run more than once."""
+"""Create or upgrade the mock inventory database. Safe to run more than once."""
 
 import argparse
 from pathlib import Path

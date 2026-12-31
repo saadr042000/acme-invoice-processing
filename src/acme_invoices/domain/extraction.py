@@ -59,6 +59,7 @@ def to_invoice(document: Document, raw: RawInvoice) -> ExtractedInvoice:
     """Raise UnclearValueError for an unreadable amount. Unclear dates are left empty."""
     corrections: list[Correction] = []
     currency = (raw.currency or "USD").strip().upper()
+    symbols: set[str] = set()
 
     def record(field: str, original: str, corrected: str) -> None:
         if original != corrected:
@@ -68,6 +69,9 @@ def to_invoice(document: Document, raw: RawInvoice) -> ExtractedInvoice:
         nonlocal currency
         repaired = re.sub("O", "0", text, flags=re.IGNORECASE)
         plain = repaired
+        symbols.update(char for char in plain if char in "$€£")
+        if len(symbols) > 1:  # one invoice in two currencies cannot be added up
+            raise UnclearValueError(field)
         for symbol, code in _CURRENCY_SYMBOLS.items():
             if symbol in plain:
                 currency, plain = code, plain.replace(symbol, "")

@@ -14,9 +14,10 @@ from acme_invoices.domain.models import (
 
 @dataclass(frozen=True)
 class Policy:
-    version: str = "3"  # change this whenever a limit or rule changes
+    version: str = "4"  # change this whenever a limit or rule changes
     scrutiny_limit: Decimal = Decimal("10000")
     near_limit_from: Decimal = Decimal("9000")
+    convertible: tuple[str, ...] = ("EUR", "GBP")  # other currencies are rejected
     price_note_above: Decimal = Decimal("0.10")  # difference from catalogue, either way
     price_hold_above: Decimal = Decimal("0.25")  # overcharge only
     due_date_tolerance_days: int = 3
@@ -38,7 +39,9 @@ def checklist_passed(answers: tuple[ChecklistAnswer, ...]) -> bool:
 def over_scrutiny_limit(
     report: ValidationReport, stated_total: Decimal | None, policy: Policy
 ) -> bool:
-    amounts = [amount for amount in (stated_total, report.computed_total) if amount is not None]
+    """Compare in USD. Without a rate the invoice is blocked, so its own currency will do."""
+    convert = report.rate.to_usd if report.rate else Decimal
+    amounts = [convert(a) for a in (stated_total, report.computed_total) if a is not None]
     return bool(amounts) and max(amounts) > policy.scrutiny_limit
 
 

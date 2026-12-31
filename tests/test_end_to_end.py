@@ -49,7 +49,7 @@ def test_pays_a_clean_invoice_once(capsys: pytest.CaptureFixture[str]) -> None:
     assert _runs() == [("PAID", ""), ("REJECTED", "DUPLICATE")]
 
 
-LARGE = """Vendor: Widgets Inc.
+LARGE = """Vendor: Precision Parts Ltd.
 Invoice Number: INV-9001
 Date: 2026-01-01
 Due Date: 2026-01-31
@@ -82,11 +82,44 @@ def test_large_invoices_get_extra_scrutiny(
     assert "PRESSURE: " in capsys.readouterr().out
 
 
+POUNDS = """Vendor: Precision Parts Ltd.
+Invoice Number: INV-9002
+Date: 2026-01-01
+Due Date: 2026-01-31
+Items:
+  WidgetA  qty: 2  unit price: £192.00
+
+Shipping: £7,616.00
+Total Amount: £8,000.00
+Payment Terms: Net 30
+"""
+
+
+def test_pounds_are_converted_before_the_scrutiny_limit_is_checked(
+    workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (workspace / "pounds.txt").write_text(POUNDS)
+    assert _run(workspace / "pounds.txt") == 0
+    assert _runs() == [("PENDING_REVIEW", "VENDOR_CURRENCY,FOREIGN_CURRENCY")]
+    output = capsys.readouterr().out
+    assert "8,000.00 GBP is 10,400.00 USD" in output
+    assert "PRESSURE: " in output  # the checklist for invoices over 10,000 USD
+
+
+def test_an_invoice_in_two_currencies_is_refused(workspace: Path) -> None:
+    (workspace / "mixed.txt").write_text(POUNDS.replace("Shipping: £", "Shipping: $"))
+    assert _run(workspace / "mixed.txt") == 1
+    assert _runs() == [("FAILED", "")]
+
+
 def test_rejects_a_suspicious_invoice(capsys: pytest.CaptureFixture[str]) -> None:
     assert _run(INVOICES / "invoice_1003.txt") == 0
     assert "Paid" not in capsys.readouterr().out
     assert _runs() == [
-        ("REJECTED", "OUT_OF_STOCK,NO_CATALOGUE_PRICE,UNCLEAR_DUE_DATE,PRESSURE_TO_PAY")
+        (
+            "REJECTED",
+            "VENDOR_BLOCKED,OUT_OF_STOCK,NO_CATALOGUE_PRICE,UNCLEAR_DUE_DATE,PRESSURE_TO_PAY",
+        )
     ]
 
 
@@ -103,7 +136,7 @@ def test_processes_a_folder_and_pays_each_invoice_once(
     assert results["invoice_1004_revised.json"] == ("PENDING_REVIEW", "REVISION")
     assert results["invoice_1012.pdf"] == (
         "PENDING_REVIEW",
-        "NEAR_LIMIT,SCAN_CORRECTED,CHANGED_IDENTITY",
+        "UNKNOWN_VENDOR,NEAR_LIMIT,SCAN_CORRECTED,CHANGED_IDENTITY",
     )
     assert results["invoice_1012.txt"][0] == "REJECTED"
     assert results["invoice_1011.txt"] == ("REJECTED", "DUPLICATE")
