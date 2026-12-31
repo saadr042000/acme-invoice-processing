@@ -13,10 +13,11 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from acme_invoices.adapters.mock_bank import MockBank
-from acme_invoices.adapters.sqlite import SqliteLedger, create_inventory
+from acme_invoices.adapters.sqlite import SqliteInventory, SqliteLedger, create_inventory
 from acme_invoices.domain.models import Outcome
 from acme_invoices.observability import stop_logging
 from acme_invoices.reporting import summarize
+from acme_invoices.reviews import ReviewDesk
 from acme_invoices.web import _file_name, _plain
 
 ROOT = Path(__file__).parents[1]
@@ -76,6 +77,8 @@ def _decide(app: AppTest, button: str, reason: str = "Checked", name: str = "Dan
     (waiting,) = SqliteLedger(Path("ledger.db")).waiting()
     app.text_input(key=f"reason-{waiting.run_id}").set_value(reason)
     app.button(key=f"{button}-{waiting.run_id}").click().run()
+    if any(element.key == f"pay-{waiting.run_id}" for element in app.button):
+        app.button(key=f"pay-{waiting.run_id}").click().run()
     assert not app.exception
 
 
@@ -112,7 +115,7 @@ def test_a_person_can_approve_and_the_queue_updates() -> None:
     assert "Give a reason" in _text(app)
     _decide(app, "yes")
     text = _text(app)
-    assert "approved and paid" in text
+    assert _plain("INV-1012 was approved. 9,975.00 USD was paid.") in text
     assert "No invoices are waiting" in text
     (run,) = SqliteLedger(Path("ledger.db")).runs()
     assert (run.outcome, run.by_person) == (Outcome.PAID, True)
@@ -128,12 +131,62 @@ def test_the_amount_to_pay_is_shown_before_approving() -> None:
     _go(app, "Review")
     assert _plain("Approving pays 4,050.00 USD.") in _text(app)
     _decide(app, "yes")
-    assert "approved and paid" in _text(app)
+    assert "was approved" in _text(app)
     _process_again(app, "invoice_1014.xml")
     assert _plain("Approving pays 4,537.50 USD.") in _text(app)
     _decide(app, "yes")
     _go(app, "Results")
     assert {tile.label: tile.value for tile in app.metric}["Paid"] == "$10,477.50"
+
+
+def test_nothing_is_paid_until_the_amount_is_confirmed() -> None:
+    app = _open()
+    _process(app, "invoice_1012.pdf")
+    _go(app, "Review")
+    ledger = SqliteLedger(Path("ledger.db"))
+    (waiting,) = ledger.waiting()
+    app.text_input(key="reviewer").set_value("Dana").run()
+    for button in ("back", "pay"):
+        app.text_input(key=f"reason-{waiting.run_id}").set_value("Checked")
+        app.button(key=f"yes-{waiting.run_id}").click().run()
+        assert _plain("9,975.00 USD to QuickShip Distributers") in _text(app)
+        assert len(ledger.waiting()) == 1
+        app.button(key=f"{button}-{waiting.run_id}").click().run()
+        assert not app.exception
+    assert ledger.waiting() == ()
+
+
+def test_a_changed_amount_is_pointed_out_before_paying(workspace: Path) -> None:
+    app = _open()
+    _process(app, "invoice_1012.pdf")
+    _go(app, "Review")
+    ledger = SqliteLedger(workspace / "ledger.db")
+    (waiting,) = ledger.waiting()
+    app.text_input(key="reviewer").set_value("Dana").run()
+    app.text_input(key=f"reason-{waiting.run_id}").set_value("Checked")
+    app.button(key=f"yes-{waiting.run_id}").click().run()
+
+    # Meanwhile, someone else approves another copy of the same invoice.
+    assert waiting.case is not None
+    ledger.record_run(waiting.case.model_copy(update={"run_id": "f" * 32}))
+    desk = ReviewDesk(ledger, MockBank(), SqliteInventory(workspace / "inventory.db"))
+    assert desk.approve("f" * 32, "Lee", "ok")[0] is Outcome.PAID
+    app.run()
+    assert _plain("changed from 9,975.00 to 0.00 USD") in _text(app)
+    app.button(key=f"pay-{waiting.run_id}").click().run()
+    assert ledger.waiting() == ()
+    assert "Nothing was due" in _text(app)
+    assert sum(run.paid_usd for run in ledger.runs()) == Decimal("9975.00")
+
+
+def test_the_name_is_kept_when_changing_pages() -> None:
+    app = _open()
+    _process(app, "invoice_1012.pdf")
+    _go(app, "Review")
+    app.text_input(key="reviewer").set_value("Dana").run()
+    _go(app, "Results")
+    _go(app, "Review")
+    assert app.text_input(key="reviewer").value == "Dana"
 
 
 def test_an_invoice_without_its_details_can_only_be_rejected(workspace: Path) -> None:
@@ -164,7 +217,7 @@ def test_an_unknown_payment_is_confirmed_by_a_person(monkeypatch: pytest.MonkeyP
     _decide(app, "no")
     assert "waiting for a decision" in _text(app)
     _decide(app, "yes")
-    assert "approved and paid" in _text(app)
+    assert "was approved" in _text(app)
 
 
 def test_two_people_deciding_on_the_same_invoice(workspace: Path) -> None:
@@ -176,7 +229,7 @@ def test_two_people_deciding_on_the_same_invoice(workspace: Path) -> None:
     (waiting,) = SqliteLedger(workspace / "ledger.db").waiting()
     SqliteLedger(workspace / "ledger.db").reject(waiting.run_id, "human:Lee", "No")
     second.text_input(key=f"reason-{waiting.run_id}").set_value("ok")
-    second.button(key=f"yes-{waiting.run_id}").click().run()
+    second.button(key=f"yes-{waiting.run_id}").click().run()  # the page refreshes first
     assert not second.exception
     assert "No invoices are waiting" in _text(second)
     assert SqliteLedger(workspace / "ledger.db").runs()[0].outcome is Outcome.REJECTED
