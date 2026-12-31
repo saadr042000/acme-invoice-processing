@@ -15,7 +15,14 @@ INVOICES = Path(__file__).parents[1] / "data" / "invoices"
 @pytest.fixture(autouse=True)
 def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    for name in (
+        "LLM_PROVIDER",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_MODEL",
+        "MAX_SPEND_USD",
+    ):
+        monkeypatch.delenv(name, raising=False)
     create_inventory(tmp_path / "inventory.db")
     return tmp_path
 
@@ -42,10 +49,45 @@ def test_pays_a_clean_invoice_once(capsys: pytest.CaptureFixture[str]) -> None:
     assert _runs() == [("PAID", ""), ("REJECTED", "DUPLICATE")]
 
 
+LARGE = """Vendor: Widgets Inc.
+Invoice Number: INV-9001
+Date: 2026-01-01
+Due Date: 2026-01-31
+Items:
+  WidgetA  qty: 15  unit price: $250.00
+  WidgetB  qty: 10  unit price: $500.00
+  GadgetX  qty: 5  unit price: $750.00
+
+Total Amount: $12,500.00
+Payment Terms: Net 30
+"""
+
+
+@pytest.mark.parametrize(
+    ("change", "outcome"),
+    [
+        (("", ""), "PAID"),
+        (("Net 30", "Immediate"), "PENDING_REVIEW"),  # the terms cannot be confirmed
+        (("Net 30", "Net 30\nNotes: Pay immediately!"), "PENDING_REVIEW"),
+        (("250.00", "300.00"), "REJECTED"),  # the total no longer adds up
+    ],
+)
+def test_large_invoices_get_extra_scrutiny(
+    change: tuple[str, str], outcome: str, workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = workspace / "large.txt"
+    path.write_text(LARGE.replace(*change) if change[0] else LARGE)
+    assert _run(path) == 0
+    assert _runs()[0][0] == outcome
+    assert "PRESSURE: " in capsys.readouterr().out
+
+
 def test_rejects_a_suspicious_invoice(capsys: pytest.CaptureFixture[str]) -> None:
     assert _run(INVOICES / "invoice_1003.txt") == 0
     assert "Paid" not in capsys.readouterr().out
-    assert _runs() == [("REJECTED", "OUT_OF_STOCK,NO_CATALOGUE_PRICE,UNCLEAR_DUE_DATE")]
+    assert _runs() == [
+        ("REJECTED", "OUT_OF_STOCK,NO_CATALOGUE_PRICE,UNCLEAR_DUE_DATE,PRESSURE_TO_PAY")
+    ]
 
 
 def test_processes_a_folder_and_pays_each_invoice_once(
@@ -59,7 +101,10 @@ def test_processes_a_folder_and_pays_each_invoice_once(
 
     results = dict(zip(sorted(p.name for p in INVOICES.iterdir()), _runs(), strict=True))
     assert results["invoice_1004_revised.json"] == ("PENDING_REVIEW", "REVISION")
-    assert results["invoice_1012.pdf"] == ("PENDING_REVIEW", "NEAR_LIMIT,SCAN_CORRECTED")
+    assert results["invoice_1012.pdf"] == (
+        "PENDING_REVIEW",
+        "NEAR_LIMIT,SCAN_CORRECTED,CHANGED_IDENTITY",
+    )
     assert results["invoice_1012.txt"][0] == "REJECTED"
     assert results["invoice_1011.txt"] == ("REJECTED", "DUPLICATE")
     assert results["invoice_1013.pdf"][0] == "REJECTED"
@@ -115,7 +160,7 @@ def test_an_unexpected_error_is_recorded_and_not_leaked(
 def test_setup_problems(
     workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("LLM_PROVIDER", "grok")
+    monkeypatch.setenv("LLM_PROVIDER", "other")
     assert _run(INVOICES / "invoice_1001.txt") == 2
     monkeypatch.delenv("LLM_PROVIDER")
     (workspace / "empty").mkdir()

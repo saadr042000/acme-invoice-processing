@@ -42,6 +42,7 @@ def _build(document: Document, fields: Fields) -> ExtractedInvoice:
     return ExtractedInvoice(
         source_name=document.name,
         source_sha256=document.sha256,
+        source_text=document.text,
         invoice_number=_text(fields.get("invoice_number")),
         revision=_text(fields.get("revision")),
         vendor_name=_text(fields.get("vendor")),

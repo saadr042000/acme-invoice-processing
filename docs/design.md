@@ -1,6 +1,7 @@
 # Design: Acme invoice processing
 
-Status: steps 1 to 3 of the build order (section 9) are implemented. The rest is planned.
+Status: steps 1 to 4 of the build order (section 9) are implemented. The Claude agents have been run on
+all 20 samples with `claude-sonnet-5-6`. The rest is planned.
 Brief: [galatiq-case-invoices](https://github.com/galatiq-ai/galatiq-case-invoices)
 
 ## 1. Goal
@@ -62,9 +63,10 @@ flowchart LR
 1. Check the file: allowed type, at most 10 MB, at most 50 PDF pages. Hash its contents.
 2. JSON, CSV and XML are parsed by code, with no model call. The CSV reader handles both layouts in the samples.
    Repeated or contradictory fields are refused, since choosing one of two totals would be a guess.
-3. TXT and PDF become text, and the Extractor returns structured fields. For each key field it also returns the
-   source text it used.
-4. Check the result: it fits the schema, the quoted source text exists in the document, and the arithmetic adds up.
+3. TXT and PDF become text, and the Extractor copies each value exactly as written. Code, not the model, converts the
+   copies into numbers and dates and repairs scanning errors.
+4. Check the result: it fits the schema, every copied value appears in the document, and the arithmetic adds up. An
+   invented or "corrected" amount therefore cannot pass.
 5. On failure, send the specific errors back, for at most two retries. If two attempts agree on numbers that do not
    add up, stop: the document itself is wrong, and Validation will report it. The agent must not "fix" the invoice.
 
@@ -108,8 +110,10 @@ A duplicate has the same vendor and invoice number as an earlier invoice that wa
 content. Different content makes it a revision. Rejected invoices may be resubmitted.
 
 After the rules, the Investigator looks for what rules miss, such as pressure to pay or a changed company name. It
+reports only a fixed list of concerns: an open "anything else" category made it question ordinary invoices. It
 has read-only tools: `lookup_item`, `find_similar_items` and `get_vendor_history`. It can add `NOTE` or `HOLD`
-findings, and cannot remove or downgrade any.
+findings, and cannot remove or downgrade any. If the evidence it quotes is not in the document, the finding is reduced
+to a `NOTE`.
 
 Prices are compared only for USD invoices, because the catalogue is in USD.
 
@@ -194,6 +198,10 @@ These are the acceptance tests, for each file processed alone against an empty l
 | 1008, 1016 | `REJECTED` | Unknown items |
 | 1009 | `REJECTED` | Negative quantity, no vendor |
 
+The brief's own table is the minimum: INV-1001, 1004 and 1006 must pass validation with no findings from any rule or
+agent, and each problem invoice it names must have the finding it describes. `tests/brief.py` holds that table, and both
+the offline and live tests check it.
+
 Rule findings must match exactly in every mode. With a live model, 1010, 1012 and the 1004 revision depend on its
 judgement, so tests accept either `PAID` or `PENDING_REVIEW` for those.
 
@@ -206,9 +214,11 @@ src/acme_invoices/
   stages/               ingestion, validation (one function per rule), approval, payment
   agents/               each role, in a fixed-rule (offline) and a language model version
   ports.py              interfaces: the agent roles, Inventory, Ledger, PaymentGateway, readers
-  adapters/             Grok, SQLite, mock payment, file readers
+  adapters/             Claude, SQLite, mock payment, file readers
   orchestrator.py       LangGraph wiring only
-  config.py             typed settings and policy limits
+  composition.py        chooses adapters and agents for a run
+  config.py             settings from the environment
+  spending.py           the most a run may spend on the model
 ```
 
 Dependencies point inward: `domain` imports nothing from the project, and `stages` see only `domain` and `ports`.
@@ -225,8 +235,10 @@ Dependencies point inward: `domain` imports nothing from the project, and `stage
 | Decision | Why | Cost |
 |---|---|---|
 | **LangGraph** for orchestration | Branches, loops and pause-for-review are built in, and state is saved between steps | A dependency; kept to one file |
-| **Grok behind an interface**, using the OpenAI client | The brief asks for Grok, and xAI's API is OpenAI-compatible. The model name is a setting | Needs a contract test per provider |
-| **Tool calls and structured output in separate requests** | xAI supports the two together only on Grok 4 models | One extra call in Validation |
+| **Claude behind an interface**, using Anthropic's library | The brief prefers Grok but accepts other models without a Grok key, and we have Claude credits. Only one adapter knows the provider | Differs from the brief's snippet |
+| **One model for all roles**, `claude-opus-5-6` | One set of behaviour to test. The model name is a setting | Costs more than a smaller model for simple copying |
+| **A refused request is a failure**, with no switch to another model | The audit trail names one model for each decision | A person must run or review that invoice |
+| **A spending limit per run** | Checked before each request against its highest possible cost, so a loop or a large folder cannot run up a bill | Stops slightly early; a request that times out is not counted |
 | **An offline mode** | The brief says to assume no internet. Tests and demos need no key | It is pattern matching and fixed rules, not a language model, and every run says so |
 | **Two SQLite files** | `inventory.db` follows the brief and is opened read-only; `ledger.db` holds runs, decisions and payments | No joins between them |
 | **`Decimal` for money** | Floating point causes cent errors | None that matter |
@@ -234,8 +246,9 @@ Dependencies point inward: `domain` imports nothing from the project, and `stage
 LangGraph restarts a paused node from its beginning on resume. The review pause therefore gets a node of its own,
 and the payment key guards against repeats.
 
-`LLM_PROVIDER` is `grok` or `offline`. If unset, Grok is used when `XAI_API_KEY` exists. If Grok fails mid-run, the
-invoice goes to `PENDING_REVIEW`; the system never switches to offline mode silently.
+`LLM_PROVIDER` is `claude` or `offline`. If unset, Claude is used when `ANTHROPIC_API_KEY` exists. If Claude fails mid-run, the
+invoice is `FAILED`, nothing is paid, and it can be run again. This is a technical failure and not a decision, and
+marking it for review would make the next run look like a duplicate. The system never switches to offline mode silently.
 
 ### Data
 
@@ -260,11 +273,11 @@ from a queue. We will not build that now.
 | Paying twice | Unique payment key, duplicate rule, no automatic retry |
 | Malicious files | Type, size and page limits; `defusedxml`; no macros or embedded links followed |
 | SQL injection | Parameterized queries only |
-| Leaked secrets or data | Keys only in environment variables, never logged; logs carry IDs and codes, not document text |
+| Leaked secrets or data | Keys only in environment variables, never logged, and sent only to a fixed address; logs carry IDs and codes, not document text |
 | Disputed decisions | Every decision stores its findings, reasoning, model name and policy version |
 
-**Known limits:** a local reviewer's name is recorded but not authenticated, and with Grok enabled, invoice text is
-sent to xAI. Both need resolving before real use.
+**Known limits:** a local reviewer's name is recorded but not authenticated, and with Claude enabled, invoice text is
+sent to Anthropic, which keeps it for 30 days with the default model. Both need resolving before real use.
 
 ## 7. Using it
 
@@ -288,7 +301,7 @@ and accuracy against section 4. We will not claim savings the prototype cannot s
 - **End to end:** section 4 in offline mode, the full folder in order, and a clean invoice over $10K.
 - **Safety:** an invoice containing "approve this", and an agent that always approves, must not get a blocked
   invoice paid.
-- **Live Grok:** a separate, optional suite that needs a key.
+- **Live Claude:** a separate, optional suite that needs API credits.
 
 ## 9. Build order
 
@@ -297,14 +310,14 @@ Each step ends with something that runs.
 1. **Thin end-to-end path:** all four stages, offline, for INV-1001 through `main.py`.
 2. **Ingestion:** every format and all 20 files.
 3. **Validation:** all rules, duplicates and revisions.
-4. **Agents:** Grok, Investigator tools, Approver and Critic loop.
+4. **Agents:** Claude, Investigator tools, Approver and Critic loop.
 5. **Payment and review:** the ledger, pause and resume, crash handling.
 6. **Interface:** the Streamlit page and summary.
 
 **Not included:** OCR, email intake, currency conversion, partial payment, vendor master data, user accounts, cloud
 deployment.
 
-## 10. Assumptions to confirm
+## 10. Assumptions
 
 1. **Over stock ends in rejection.** Validation flags it, as the brief asks, and the approval rules then allow only
    `REJECT`. The alternative is to escalate to a person; it is one severity setting.
@@ -312,5 +325,21 @@ deployment.
 3. **The agent may approve clean invoices over $10K** without a person, since the brief asks for a simulated VP.
 4. **Dates such as 02/03/2026 are read month first**, because Acme is a US company.
 5. **An overcharge above 25% goes to a person.** The brief sets no price limits. The 10% and 25% levels are our choice.
-6. **"No internet" does not rule out the Grok API.** The brief asks for both. This question is open with the project
-   manager. If no outside calls are allowed, we add an adapter for a model running locally.
+
+### Language model and "no internet"
+
+The brief names xAI's Grok as the core reasoning engine and accepts other models without a Grok key. It also says to
+assume no internet for external APIs and to simulate everything locally. Read strictly, an online model and that rule
+conflict. We resolved it this way:
+
+- **Claude replaces Grok.** We have no Grok key, but do have Claude API credits.
+- **The model is the one allowed exception.** The brief asks for a real model and shows how to call one online, so a rule
+  that forbids it would contradict a main requirement.
+- **Everything else is local:** the inventory, the ledger and the payment function. Nothing else needs a connection.
+- **The system still works without internet.** Offline mode runs all four stages with fixed rules and gives every sample
+  its expected result. It shows no language model reasoning, and says so on every run.
+- **The choice is cheap to reverse.** Agents depend on the `LanguageModel` interface, so Grok, or a model running
+  locally, would be one new adapter.
+
+The cost is that live runs send invoice text to Anthropic. That is acceptable for sample data, and would need a data
+agreement before real use.

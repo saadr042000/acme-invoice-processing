@@ -3,10 +3,8 @@
 Each rule is a function that yields findings. Add one to RULES to extend the checks.
 """
 
-import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import timedelta
 from decimal import Decimal
 
 from acme_invoices.domain.models import (
@@ -18,7 +16,7 @@ from acme_invoices.domain.models import (
     item_key,
 )
 from acme_invoices.domain.policy import Policy
-from acme_invoices.ports import Inventory, Ledger
+from acme_invoices.ports import Inventory, Investigator, Ledger
 
 TOLERANCE = Decimal("0.01")
 
@@ -26,7 +24,6 @@ TOLERANCE = Decimal("0.01")
 @dataclass(frozen=True)
 class Context:
     invoice: ExtractedInvoice
-    computed_total: Decimal | None
     inventory: Inventory
     ledger: Ledger
     policy: Policy
@@ -113,10 +110,10 @@ def arithmetic(context: Context) -> Iterator[Finding]:
     for line in invoice.lines:
         if line.amount is not None and _differs(line.amount, line.quantity * line.unit_price):
             yield _block("LINE_MISMATCH", f"The amount for {line.item} does not add up.")
-    items = sum((line.quantity * line.unit_price for line in invoice.lines), Decimal(0))
+    items = invoice.computed_subtotal
     if invoice.subtotal is not None and _differs(invoice.subtotal, items):
         yield _block("SUBTOTAL_MISMATCH", f"Subtotal is {invoice.subtotal}, expected {items:.2f}.")
-    expected = context.computed_total
+    expected = invoice.computed_total
     if invoice.total is not None and expected is not None and _differs(invoice.total, expected):
         yield _block("TOTAL_MISMATCH", f"Total is {invoice.total}, expected {expected:.2f}.")
 
@@ -136,10 +133,9 @@ def due_date(context: Context) -> Iterator[Finding]:
 def payment_terms(context: Context) -> Iterator[Finding]:
     """Compare the due date with terms such as "Net 30". Other wording is not checked."""
     invoice = context.invoice
-    match = re.fullmatch(r"net (\d{1,3})(?: days)?", (invoice.payment_terms or "").lower())
-    if match is None or invoice.invoice_date is None or invoice.due_date is None:
+    expected = invoice.due_date_from_terms
+    if expected is None or invoice.due_date is None:
         return
-    expected = invoice.invoice_date + timedelta(days=int(match[1]))
     if abs((invoice.due_date - expected).days) > context.policy.due_date_tolerance_days:
         yield _note(
             "TERMS_MISMATCH",
@@ -197,16 +193,27 @@ def validate(
     rules: tuple[Rule, ...] = RULES,
 ) -> ValidationReport:
     """Run every rule, so the report lists all problems and not only the first."""
-    context = Context(invoice, _computed_total(invoice), inventory, ledger, policy)
+    context = Context(invoice, inventory, ledger, policy)
     findings = tuple(finding for rule in rules for finding in rule(context))
-    return ValidationReport(findings=findings, computed_total=context.computed_total)
+    return ValidationReport(findings=findings, computed_total=invoice.computed_total)
 
 
-def _computed_total(invoice: ExtractedInvoice) -> Decimal | None:
-    if not invoice.lines:
-        return None
-    items = sum((line.quantity * line.unit_price for line in invoice.lines), Decimal(0))
-    return items + (invoice.tax or Decimal(0)) + (invoice.shipping or Decimal(0))
+def add_investigation(
+    invoice: ExtractedInvoice, report: ValidationReport, investigator: Investigator
+) -> ValidationReport:
+    """Add the investigator's concerns. It cannot remove findings or block an invoice."""
+    concerns = tuple(
+        finding.model_copy(
+            update={
+                "source": "agent",
+                "severity": Severity.HOLD
+                if finding.severity is Severity.BLOCK
+                else finding.severity,
+            }
+        )
+        for finding in investigator.investigate(invoice, report)
+    )
+    return report.model_copy(update={"findings": report.findings + concerns})
 
 
 def _differs(stated: Decimal, expected: Decimal) -> bool:

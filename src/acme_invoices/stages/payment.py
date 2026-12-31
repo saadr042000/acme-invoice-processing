@@ -12,6 +12,7 @@ from acme_invoices.domain.models import (
     Severity,
     ValidationReport,
 )
+from acme_invoices.observability import log_event
 from acme_invoices.ports import Ledger, PaymentGateway
 
 logger = logging.getLogger(__name__)
@@ -40,9 +41,7 @@ def pay(
         succeeded = gateway.pay(invoice.vendor_name, amount)
         ledger.finish_payment(key, PaymentStatus.SUCCEEDED if succeeded else PaymentStatus.FAILED)
     except Exception as error:  # the money may have moved, so never assume failure or retry
-        logger.error(
-            "payment_unknown", extra={"run_id": run_id, "data": {"error": type(error).__name__}}
-        )
+        log_event(logger, "payment_unknown", level=logging.ERROR, error=type(error).__name__)
         return Outcome.PENDING_REVIEW, "The payment result is unknown. Check with the bank."
     if not succeeded:
         return Outcome.FAILED, "The bank declined the payment."

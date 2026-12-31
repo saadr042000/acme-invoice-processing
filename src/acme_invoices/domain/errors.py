@@ -13,5 +13,9 @@ class IngestionError(InvoiceError):
     """The document could not be read reliably."""
 
 
+class ModelError(InvoiceError):
+    """The language model was unavailable or gave no usable answer."""
+
+
 class PaymentRefusedError(InvoiceError):
     """A payment was requested that the rules do not permit."""

@@ -3,21 +3,19 @@
 import argparse
 import json
 import logging
-import os
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from acme_invoices.adapters.mock_bank import MockBank
-from acme_invoices.adapters.parsers import RoutedExtractor
-from acme_invoices.adapters.readers import FileReader
 from acme_invoices.adapters.sqlite import SqliteInventory, SqliteLedger
-from acme_invoices.agents.offline import OfflineApprover, OfflineCritic, OfflineExtractor
+from acme_invoices.composition import build_services
+from acme_invoices.config import Settings, load_settings
 from acme_invoices.domain.errors import SetupError
 from acme_invoices.domain.models import Decision, Outcome, RunResult
-from acme_invoices.orchestrator import Pipeline, Services
+from acme_invoices.orchestrator import Pipeline
+from acme_invoices.spending import Spending
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -35,28 +33,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if os.environ.get("LLM_PROVIDER", "offline").lower() != "offline":
-            raise SetupError("Only offline mode is built so far. Set LLM_PROVIDER=offline.")
+        settings = load_settings()
         paths = _invoice_files(args.invoice_path)
         inventory = SqliteInventory(args.inventory_db)
+        spending = Spending(settings.max_spend)
+        ledger = SqliteLedger(args.ledger_db)
+        pipeline = Pipeline(build_services(settings, inventory, ledger, spending))
     except SetupError as error:
         print(f"Setup problem: {error}", file=sys.stderr)
         return 2
 
     handler = _configure_logging(args.log_file)
     try:
-        print("Mode: offline (fixed rules, no language model)")
-        pipeline = Pipeline(
-            Services(
-                reader=FileReader(),
-                extractor=RoutedExtractor(OfflineExtractor()),
-                approver=OfflineApprover(),
-                critic=OfflineCritic(),
-                inventory=inventory,
-                ledger=SqliteLedger(args.ledger_db),
-                gateway=MockBank(),
-            )
-        )
+        print(_mode(settings))
         results = []
         for path in paths:
             results.append(pipeline.process(path))
@@ -67,7 +56,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         handler.close()
     if len(results) > 1:
         _show_summary(results)
+    if settings.provider == "claude":
+        print(f"Estimated model cost: ${spending.spent:.4f} (limit ${spending.limit})")
     return 1 if any(result.outcome is Outcome.FAILED for result in results) else 0
+
+
+def _mode(settings: Settings) -> str:
+    if settings.provider == "claude":
+        return f"Mode: Claude ({settings.model}). Invoice text is sent to Anthropic."
+    return "Mode: offline (fixed rules, no language model)"
 
 
 def _invoice_files(path: Path) -> list[Path]:
@@ -93,8 +90,14 @@ def _show(result: RunResult) -> None:
         for finding in result.report.findings:
             print(f"                {finding.severity:<5} {finding.code}: {finding.message}")
     if result.decision:
-        rounds = len(result.decision.critique_rounds)
-        print(f"3 Approval    {result.decision.decision} after {rounds} review round(s)")
+        rounds = result.decision.critique_rounds
+        print(f"3 Approval    {result.decision.decision} after {len(rounds)} review round(s)")
+        for number, critique in enumerate(rounds, start=1):
+            for objection in critique.objections:
+                print(f"                round {number} objection: {objection}")
+        for answer in result.decision.checklist:
+            mark = "pass" if answer.passed else "FAIL"
+            print(f"                {mark}  {answer.item}: {answer.evidence}")
         print(f"4 Payment     {_payment(result)}")
     print(f"\nResult: {result.outcome}\nReason: {result.reason}\nRun ID: {result.run_id}")
 

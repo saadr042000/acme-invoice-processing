@@ -1,5 +1,6 @@
 """SQLite inventory and ledger."""
 
+import difflib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -16,6 +17,9 @@ from acme_invoices.domain.models import (
     PriorInvoice,
     PriorState,
     RunResult,
+    VendorHistory,
+    item_key,
+    vendor_key,
 )
 
 # Items and stock come from the brief. Prices are inferred from the sample invoices.
@@ -68,12 +72,11 @@ class SqliteInventory:
             ) from error
 
     def find(self, item: str) -> CatalogueItem | None:
-        name = "".join(item.replace("-", "").split()).lower()
         with _connect(self._uri, uri=True) as db:
             row = db.execute(
                 "SELECT stock, unit_price FROM inventory "
                 "WHERE lower(replace(replace(item, ' ', ''), '-', '')) = ?",
-                (name,),
+                (item_key(item),),
             ).fetchone()
         if row is None:
             return None
@@ -81,6 +84,11 @@ class SqliteInventory:
         return CatalogueItem(
             stock=stock or 0, unit_price=None if price is None else Decimal(str(price))
         )
+
+    def similar(self, item: str) -> tuple[str, ...]:
+        with _connect(self._uri, uri=True) as db:
+            names = {item_key(row[0]): row[0] for row in db.execute("SELECT item FROM inventory")}
+        return tuple(names[key] for key in difflib.get_close_matches(item_key(item), names))
 
 
 class SqliteLedger:
@@ -126,6 +134,20 @@ class SqliteLedger:
             )
             for fingerprint, status in payments
         ) + tuple(PriorInvoice(fingerprint=row[0], state=PriorState.IN_REVIEW) for row in reviews)
+
+    def vendor_history(self, vendor: str) -> VendorHistory:
+        with _connect(self._path) as db:
+            counts = dict(
+                db.execute(
+                    "SELECT outcome, count(*) FROM runs WHERE vendor_key = ? GROUP BY outcome",
+                    (vendor_key(vendor),),
+                ).fetchall()
+            )
+        return VendorHistory(
+            paid=counts.get(Outcome.PAID, 0),
+            rejected=counts.get(Outcome.REJECTED, 0),
+            in_review=counts.get(Outcome.PENDING_REVIEW, 0),
+        )
 
     def begin_payment(
         self, key: tuple[str, str], run_id: str, amount: Decimal, fingerprint: str

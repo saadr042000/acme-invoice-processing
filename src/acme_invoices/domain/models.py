@@ -2,12 +2,12 @@
 
 import hashlib
 import re
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 
 def _printable(text: str) -> str:
@@ -90,9 +90,14 @@ def item_key(name: str) -> str:
     return re.sub(r"[\s-]", "", name).casefold()
 
 
+def vendor_key(name: str) -> str:
+    return re.sub(r"[\W_]", "", name).casefold()
+
+
 class ExtractedInvoice(Record):
     source_name: str
     source_sha256: str
+    source_text: str = Field(default="", repr=False)
     invoice_number: InvoiceNumber | None = None
     revision: CleanText | None = None
     vendor_name: CleanText | None = None
@@ -113,9 +118,28 @@ class ExtractedInvoice(Record):
     @property
     def key(self) -> tuple[str, str] | None:
         """Vendor and invoice number in comparable form, or None if either is missing."""
-        vendor = re.sub(r"[\W_]", "", self.vendor_name or "").casefold()
+        vendor = vendor_key(self.vendor_name or "")
         number = self.invoice_number or ""
         return (vendor, number) if vendor and number else None
+
+    @property
+    def computed_total(self) -> Decimal | None:
+        """What the total should be, or None if there are no lines to add up."""
+        if not self.lines:
+            return None
+        return self.computed_subtotal + (self.tax or 0) + (self.shipping or 0)
+
+    @property
+    def computed_subtotal(self) -> Decimal:
+        return sum((line.quantity * line.unit_price for line in self.lines), Decimal(0))
+
+    @property
+    def due_date_from_terms(self) -> date | None:
+        """The due date given by terms such as "Net 30". Other wording is not understood."""
+        match = re.fullmatch(r"net (\d{1,3})(?: days)?", (self.payment_terms or "").lower())
+        if match is None or self.invoice_date is None:
+            return None
+        return self.invoice_date + timedelta(days=int(match[1]))
 
     @property
     def fingerprint(self) -> str:
@@ -131,7 +155,8 @@ class ExtractedInvoice(Record):
 class Finding(Record):
     code: str
     severity: Severity
-    message: str
+    message: CleanText
+    source: Literal["rule", "agent"] = "rule"
 
 
 class ValidationReport(Record):
@@ -150,17 +175,35 @@ class ApprovalCase(Record):
     invoice: ExtractedInvoice
     report: ValidationReport
     allowed: Decision  # the most lenient decision the rules permit
+    needs_checklist: bool = False
+
+
+class ChecklistItem(StrEnum):
+    """What must hold before an agent may approve an invoice over the scrutiny limit."""
+
+    VENDOR = "VENDOR"
+    AMOUNT = "AMOUNT"
+    ITEMS = "ITEMS"
+    TERMS = "TERMS"
+    PRESSURE = "PRESSURE"
+
+
+class ChecklistAnswer(Record):
+    item: ChecklistItem
+    passed: bool
+    evidence: CleanText
 
 
 class ApprovalDraft(Record):
     decision: Decision
-    reasoning: str
+    reasoning: CleanText
     cited_findings: tuple[str, ...] = ()
+    checklist: tuple[ChecklistAnswer, ...] = ()
 
 
 class CritiqueRound(Record):
     draft: ApprovalDraft
-    objections: tuple[str, ...]
+    objections: tuple[CleanText, ...]
 
 
 class ApprovalDecision(Record):
@@ -168,7 +211,9 @@ class ApprovalDecision(Record):
     reasoning: str
     cited_findings: tuple[str, ...]
     critique_rounds: tuple[CritiqueRound, ...]
+    checklist: tuple[ChecklistAnswer, ...] = ()
     decided_by: str
+    model: str  # which language model took part, or "offline"
     policy_version: str
 
 
@@ -176,6 +221,12 @@ class PaymentStatus(StrEnum):
     PENDING = "PENDING"  # started, result unknown
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
+
+
+class VendorHistory(Record):
+    paid: int
+    rejected: int
+    in_review: int
 
 
 class PriorState(StrEnum):

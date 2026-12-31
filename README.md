@@ -3,9 +3,10 @@
 A multi-agent prototype that reads an invoice, validates it against inventory, decides whether to approve it, and
 makes a mock payment. Built for the [Galatiq case](https://github.com/galatiq-ai/galatiq-case-invoices).
 
-**Status:** step 3 of 6. All four stages run end to end in offline mode, and all 20 sample files (PDF, TXT, JSON, CSV
-and XML) can be read. Offline mode uses fixed rules, not a language model. Every sample
-produces its [expected result](data/expected_outcomes.json).
+**Status:** step 4 of 6. All four stages run end to end, and all 20 sample files (PDF, TXT, JSON, CSV and XML) can be
+read. In offline mode, every sample produces its [expected result](data/expected_outcomes.json). With
+Claude (`claude-sonnet-5-6`), all 20 reached an accepted result on 30 December 2026. A model's answers can vary between
+runs.
 See the [design](docs/design.md) for the full plan.
 
 ## Setup
@@ -31,12 +32,40 @@ python main.py --invoice_path=data/invoices                    # a folder, with 
 Running the same invoice again is rejected as a duplicate. To start over, delete `ledger.db`. JSON logs are written to
 `logs/pipeline.jsonl`. The exit code is 0 for any business result, 1 for a failure and 2 for a setup problem.
 
+## Modes
+
+| Mode | Agents | Needs |
+|---|---|---|
+| Offline (default) | Fixed rules, no language model | Nothing |
+| Claude | Extractor, investigator, VP approver and critic | A Claude API account with credits, and internet access |
+
+To use Claude, copy `.env.example` to `.env`, then either sign in and set `LLM_PROVIDER=claude`, or set
+`ANTHROPIC_API_KEY`:
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+```
+
+Invoice text is then sent to Anthropic. Each run prints its estimated cost and stops before passing `MAX_SPEND_USD`
+($1.00 by default). Both modes obey the same approval limits, so a wrong or manipulated answer cannot pay a forbidden
+invoice.
+
+The brief prefers Grok but accepts other models without a Grok key, and says to assume no internet. We use Claude, as the
+one part that needs a connection. The [design](docs/design.md#language-model-and-no-internet) explains why.
+
 ## Development
 
 Run the checks:
 
 ```bash
 ruff check . && ruff format --check . && mypy && pytest
+```
+
+The checks never call Claude. To test the real agents on every sample, which costs money (`MAX_SPEND_USD` covers all the
+tests together):
+
+```bash
+pytest -m live
 ```
 
 ## Contents
