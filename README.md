@@ -1,13 +1,75 @@
 # Acme invoice processing
 
-A multi-agent prototype that reads an invoice, validates it against inventory, decides whether to approve it, and
-makes a mock payment. Built for the [Galatiq case](https://github.com/galatiq-ai/galatiq-case-invoices).
+Acme Corp loses $2M a year on manual invoice handling, with a 30% error rate and 5-day delays. This prototype
+reads an invoice, checks it, decides on it with a written reason, and pays it once. People only see the ones that need
+their judgement. Built for the [Galatiq case](https://github.com/galatiq-ai/galatiq-case-invoices).
 
-**Status:** all six build steps are done. The four stages run end to end, and all 20 sample files (PDF, TXT, JSON, CSV and XML) can be
-read. In offline mode, every sample produces its [expected result](data/expected_outcomes.json). With
-Claude (`claude-sonnet-5-6`, the default model), all 20 reached an accepted result on 31 December 2026. A model's
-answers can vary between runs.
-See the [design](docs/design.md) for the full plan.
+## What it does for the business
+
+| Acme's problem | What the system does | On the 20 sample invoices, with Claude |
+|---|---|---|
+| 5-day delays | Decides in one pass, with no email chain | All 20 in 2.5 minutes, about 7.5 seconds each |
+| Staff time | Finishes clear cases alone, and explains the rest | 17 finished without a person, 3 waiting for one |
+| 30% error rate | Recomputes every total and checks stock, prices, vendors and dates | Every problem that the brief lists was found |
+| Fraud and double payment | Fixed rules that no agent can override, and one payment per invoice | 11 rejected, including a blocked vendor and 2 duplicates |
+| Frustrated stakeholders | Records who decided what, and why | A full history for every invoice |
+
+The model cost about $0.48 for all 20. These are results on sample data. They show what the prototype can do, not savings
+for Acme, which would need a trial on real invoices.
+
+## How it works
+
+```mermaid
+flowchart LR
+    F[Invoice file] --> I["1 Ingestion<br/>Extractor agent"]
+    I -->|re-reads if a check fails| I
+    I --> V["2 Validation<br/>Rules + Investigator agent"]
+    T[("Stock, vendors,<br/>past invoices")] -->|tools| V
+    V --> A["3 Approval<br/>VP agent"]
+    A <-->|objections, up to 2 revisions| C[Critic agent]
+    A -->|approve| P["4 Payment<br/>No agent"]
+    A -->|reject| R[Rejected, with reasons]
+    A -->|unsure| H[A person decides]
+    H -->|approve| P
+    H -->|reject| R
+```
+
+**Agents advise, code decides.** The agents read, investigate, argue and explain. JSON, CSV and XML files
+are read by code, since they need no interpretation. Fixed rules set the most lenient
+decision they may make, so a persuasive invoice or a wrong answer cannot cause a forbidden payment. The
+[design](docs/design.md) covers the reasons, trade-offs and assumptions.
+
+## An example with Claude
+
+INV-1012 is for $9,975, just under the $10,000 limit for extra scrutiny. It comes from "QuickShip Distributers (formerly
+FastShip Ltd.)". This is what happened in a real run with `claude-sonnet-5-6`:
+
+1. **The rules** found that QuickShip is not on Acme's vendor list, that the total is close to the limit, and that two
+   scanning errors had been repaired, such as `$3,500.O0` with a letter O.
+2. **The Investigator** used its tools `lookup_vendor` and `get_vendor_history`. It reported that FastShip is "an active
+   vendor on Acme's list with no earlier invoices on record, so the rename should be confirmed".
+3. **The VP agent** sent it to a person, and the Critic had no objections:
+
+> A person should hold payment: QuickShip Distributers is not on the vendor list (UNKNOWN_VENDOR) and says it was formerly
+> FastShip Ltd. (CHANGED_IDENTITY), so confirm the rename with FastShip using contact details already on file, not those on
+> this invoice.
+
+On a revised invoice whose original was already paid, it advised: "pay only the 4,050.00 USD difference". Without an API
+key, the system runs in offline mode, which uses fixed rules and shows none of this reasoning.
+
+### Self-correction
+
+| Loop | What happens | Seen with Claude on the samples? |
+|---|---|---|
+| Extractor | Code checks that every value is in the document and that the total adds up. If not, the agent reads it again | Yes. INV-1013 (PDF) did not add up. The agent read it again, got the same values, and the invoice was rejected as $50 wrong instead of being "fixed" |
+| VP agent and Critic | The Critic's objections go back to the VP agent, at most twice. If they still disagree, a person decides | Not needed: the Critic accepted every first draft we checked |
+
+Tests with prepared model replies cover both loops, including a corrected reading, a revised decision and a lasting
+disagreement. They are free to run after the setup below:
+
+```bash
+pytest -v -k "corrects_itself or revise_a_decision or lasting_disagreement"
+```
 
 ## Setup
 
@@ -103,8 +165,11 @@ Run the checks:
 ruff check . && ruff format --check . && mypy && pytest
 ```
 
-The checks never call Claude. To test the real agents on every sample, which costs money (`MAX_SPEND_USD` covers all the
-tests together):
+The checks never call Claude. In offline mode, every sample must give its
+[expected result](data/expected_outcomes.json). With Claude, all 20 reached an accepted result on 31 December 2026, but a
+model's answers can vary between runs.
+
+To test the real agents on every sample, which costs money (`MAX_SPEND_USD` covers all the tests together):
 
 ```bash
 pytest -m live
